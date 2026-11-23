@@ -6,9 +6,11 @@ import os
 import re
 import threading
 import time
+import uuid
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import torch
 from peft import PeftModel
@@ -51,6 +53,17 @@ GEN_TOP_P = float(os.getenv("GEN_TOP_P", "0.90"))
 COUNCIL_META_MODE = os.getenv("COUNCIL_META_MODE", "adapter").strip().lower()
 
 CONSULTATION_SCHEMA_VERSION = "athar_consultation_v2"
+SCREEN3_STREAM_SCHEMA_VERSION = "screen3_stream_v1"
+SCREEN3_STREAM_EVENT_TYPES = (
+    "progress",
+    "intervention_started",
+    "output_completed",
+    "output_replaced",
+    "intervention_completed",
+    "completed",
+    "non_fatal_error",
+    "failed",
+)
 SPRINT_COUNT = 12
 OPEN_STATUS = "OPEN"
 EVIDENCE_CODES = {"E1", "E2", "E3", "I1", "I2", "A1", "U"}
@@ -918,16 +931,21 @@ class AtharCouncilEngine:
             "opinion": opinion,
         }
 
-    def _run_specialists(
+    def _run_specialists_stream(
         self,
         request: Dict[str, Any],
         selected: List[Dict[str, Any]],
         advisor_timings: Dict[str, float],
         batch_timings: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
+        *,
+        emit_event: Optional[Any] = None,
+    ) -> Iterator[Dict[str, Any]]:
         size = _specialist_batch_size()
+        total_specialists = max(1, len(selected))
+        completed_specialists = 0
 
-        def run_group(group: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        def run_group(group: List[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
+            nonlocal completed_specialists
             if len(group) == 1:
                 advisor = group[0]
                 advisor_id = advisor["advisor_id"]
@@ -937,6 +955,20 @@ class AtharCouncilEngine:
                 elapsed = time.perf_counter() - started
                 advisor_timings[advisor_id] = round(elapsed, 3)
                 print(f"[council] Finished Specialist {advisor_id} in {elapsed:.2f}s", flush=True)
+                completed_specialists += 1
+                if emit_event is not None:
+                    pct = 5 + round((completed_specialists / total_specialists) * 40)
+                    yield emit_event(
+                        "progress",
+                        stage="specialist_batch_completed",
+                        progress_percent=min(45, max(5, int(pct))),
+                        message=f"اكتمل تحليل المستشار {advisor_id} ({completed_specialists}/{total_specialists}).",
+                        details={
+                            "completed_specialists": completed_specialists,
+                            "total_specialists": total_specialists,
+                            "advisor_ids": [advisor_id],
+                        },
+                    )
                 return [output]
 
             prepared = [self._prepare_advisor(advisor, request, selected) for advisor in group]
@@ -967,6 +999,20 @@ class AtharCouncilEngine:
                     f"generation_seconds={generation:.3f} total_seconds={elapsed:.3f}",
                     flush=True,
                 )
+                completed_specialists += len(group)
+                if emit_event is not None:
+                    pct = 5 + round((completed_specialists / total_specialists) * 40)
+                    yield emit_event(
+                        "progress",
+                        stage="specialist_batch_completed",
+                        progress_percent=min(45, max(5, int(pct))),
+                        message=f"اكتمل تحليل {completed_specialists} من {total_specialists} مستشارين.",
+                        details={
+                            "completed_specialists": completed_specialists,
+                            "total_specialists": total_specialists,
+                            "advisor_ids": [a["advisor_id"] for a in group],
+                        },
+                    )
                 return outputs
 
             # Leaving the exception block releases the failed CUDA call's traceback.
@@ -974,13 +1020,51 @@ class AtharCouncilEngine:
             elapsed = time.perf_counter() - started
             batch_timings.append({"size": len(group), "fallback": reason, "total": round(elapsed, 3)})
             print(f"[council] Splitting specialist batch: size={len(group)} reason={reason}", flush=True)
+            if emit_event is not None:
+                yield emit_event(
+                    "non_fatal_error",
+                    failure={
+                        "code": "SPECIALIST_BATCH_SPLIT",
+                        "stage": "specialists",
+                        "message": f"Split specialist batch of size {len(group)} due to {reason}; retrying smaller groups.",
+                        "recoverable": True,
+                        "retryable": False,
+                        "details": {
+                            "batch_size": len(group),
+                            "reason": reason,
+                        },
+                    },
+                )
             middle = len(group) // 2
-            return run_group(group[:middle]) + run_group(group[middle:])
+            left = yield from run_group(group[:middle])
+            right = yield from run_group(group[middle:])
+            return left + right
 
-        outputs = []
+        outputs: List[Dict[str, Any]] = []
         for i in range(0, len(selected), size):
-            outputs.extend(run_group(selected[i : i + size]))
+            group_outputs = yield from run_group(selected[i : i + size])
+            outputs.extend(group_outputs)
         return outputs
+
+    def _run_specialists(
+        self,
+        request: Dict[str, Any],
+        selected: List[Dict[str, Any]],
+        advisor_timings: Dict[str, float],
+        batch_timings: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        gen = self._run_specialists_stream(
+            request,
+            selected,
+            advisor_timings,
+            batch_timings,
+            emit_event=None,
+        )
+        while True:
+            try:
+                next(gen)
+            except StopIteration as stop:
+                return stop.value
 
     def _run_advisor_screen3_intervention(
         self,
@@ -2420,11 +2504,54 @@ class AtharCouncilEngine:
             "results": [{"text": milestone}],
         }
 
+    @staticmethod
+    def _make_stream_event(
+        run_id: str,
+        consultation_id: Any,
+        sequence: int,
+        event_type: str,
+        *,
+        intervention_index: Optional[int] = None,
+        output_index: Optional[int] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "schema_version": SCREEN3_STREAM_SCHEMA_VERSION,
+            "event": event_type,
+            "run_id": run_id,
+            "consultation_id": consultation_id,
+            "event_id": f"{run_id}:evt:{sequence:04d}",
+            "sequence": sequence,
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "intervention_index": intervention_index,
+            "output_index": output_index,
+            **extra,
+        }
+        # RunPod SDK handle_job aborts the stream whenever a yielded chunk
+        # contains a truthy top-level "error" key.
+        payload.pop("error", None)
+        return payload
+
     def _run_meta(
         self,
         request: Dict[str, Any],
         advisor_outputs: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
+        gen = self._run_meta_stream(request, advisor_outputs, emit_event=None, state=None)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as stop:
+                return stop.value
+
+    def _run_meta_stream(
+        self,
+        request: Dict[str, Any],
+        advisor_outputs: List[Dict[str, Any]],
+        *,
+        emit_event: Optional[Any] = None,
+        state: Optional[Dict[str, Any]] = None,
+    ) -> Iterator[Dict[str, Any]]:
         """Generate Screen-3 with a split Meta architecture.
 
         Phase A1 — Advisor commentary:
@@ -3209,6 +3336,16 @@ class AtharCouncilEngine:
         # markers. That could waste ~18 minutes after all Specialists had already
         # completed. Reviews are commentary, not the intervention contract, so
         # malformed commentary now degrades safely instead of aborting Screen 3.
+        if state is not None:
+            state["stage"] = "meta_review"
+        if emit_event is not None:
+            yield emit_event(
+                "progress",
+                stage="meta_review_started",
+                progress_percent=50,
+                message=f"بدأت مراجعة {meta['slug']} لآراء المستشارين.",
+                details={"advisor_count": len(involved_ids), "meta_advisor": meta["slug"]},
+            )
         review_pack = generate_reviews(review_task)
         review_errors, bad_review_ids = review_validation_errors(review_pack)
 
@@ -3259,6 +3396,30 @@ class AtharCouncilEngine:
             raise ValueError(
                 "Internal REVIEW fallback failed for: "
                 + ", ".join(missing_after_fallback)
+            )
+
+        if emit_event is not None:
+            if fallback_review_ids:
+                yield emit_event(
+                    "non_fatal_error",
+                    failure={
+                        "code": "META_REVIEW_FALLBACK",
+                        "stage": "meta_review",
+                        "message": f"Used advisor-grounded fallback commentary for {len(fallback_review_ids)} advisor(s).",
+                        "recoverable": True,
+                        "retryable": False,
+                        "details": {"fallback_advisor_ids": list(fallback_review_ids)},
+                    },
+                )
+            yield emit_event(
+                "progress",
+                stage="meta_review_completed",
+                progress_percent=60,
+                message="اكتملت مراجعة آراء المستشارين.",
+                details={
+                    "advisor_count": len(involved_ids),
+                    "fallback_count": len(fallback_review_ids),
+                },
             )
 
         # ------------------------------------------------------------------
@@ -4114,6 +4275,15 @@ class AtharCouncilEngine:
         # Exactly ONE Meta strategy call.
         # Weak/malformed extra proposals are filtered locally and can never
         # trigger another paid model call or abort the request.
+        if state is not None:
+            state["stage"] = "strategy_synthesis"
+        if emit_event is not None:
+            yield emit_event(
+                "progress",
+                stage="strategy_synthesis_started",
+                progress_percent=65,
+                message="جاري اعتماد محفظة التدخلات الاستراتيجية.",
+            )
         strategy_raw = generate_strategy(strategy_task)
 
         try:
@@ -4153,6 +4323,29 @@ class AtharCouncilEngine:
             "kept_original_indices": [],
             "stabilization": strategy_stabilization_debug,
         }
+
+        if emit_event is not None:
+            if strategy_stabilization_debug.get("deterministic_candidates_used", 0) > 0:
+                yield emit_event(
+                    "non_fatal_error",
+                    failure={
+                        "code": "STRATEGY_CANDIDATE_FALLBACK",
+                        "stage": "strategy_synthesis",
+                        "message": "Supplemented intervention portfolio with request-grounded fallback candidate(s).",
+                        "recoverable": True,
+                        "retryable": False,
+                        "details": {
+                            "deterministic_candidates_used": strategy_stabilization_debug["deterministic_candidates_used"],
+                        },
+                    },
+                )
+            yield emit_event(
+                "progress",
+                stage="strategy_synthesis_completed",
+                progress_percent=75,
+                message=f"تم اعتماد {len(strategy.get('interventions') or [])} تدخلات؛ بدء توليد المخرجات التنفيذية.",
+                details={"total_interventions": len(strategy.get("interventions") or [])},
+            )
 
         # ------------------------------------------------------------------
         # PHASE B — generate the 12-week route separately for each approved
@@ -5701,66 +5894,213 @@ class AtharCouncilEngine:
         approved = strategy["interventions"]
         interventions: List[Dict[str, Any]] = []
         plan_debug: List[Dict[str, Any]] = []
+        total_interventions = len(approved)
+        total_outputs_expected = max(1, total_interventions * SPRINT_COUNT)
+
+        if state is not None:
+            state["stage"] = "output_generation"
+
+        artifact_by_week = {
+            1: "وثيقة خط الأساس",
+            2: "وثيقة النطاق والمعايير",
+            3: "أداة العمل الأساسية",
+            4: "قائمة التحقق من الجاهزية",
+            5: "سجل التطبيق الأولي",
+            6: "سجل جودة الأدلة",
+            7: "مذكرة تحليل الفجوات",
+            8: "نسخة العمل المحسنة",
+            9: "مذكرة مراجعة الجودة",
+            10: "نسخة التشغيل النهائية",
+            11: "جدول المسؤوليات والاستمرارية",
+            12: "الملف الختامي وقرار المتابعة",
+        }
 
         for idx, intervention in enumerate(approved, start=1):
+            intervention_index = idx - 1
+            if state is not None:
+                state["intervention_index"] = intervention_index
+                state["output_index"] = None
+
             print(
-                f"[council] {meta['slug']} planning intervention {idx}/{len(approved)}: "
+                f"[council] {meta['slug']} planning intervention {idx}/{total_interventions}: "
                 f"{intervention.get('title')}",
                 flush=True,
             )
-            plan, chunk_debug = generate_chunked_sprint_plan(intervention)
 
-            by_sprint = {
-                int(unit.get("_sprint") or 0): unit
-                for unit in (plan.get("outputs") or [])
-                if isinstance(unit, dict)
-                and 1 <= int(unit.get("_sprint") or 0) <= SPRINT_COUNT
+            intervention_header = {
+                "title": intervention["title"],
+                "confidence_level": intervention["confidence_level"],
+                "impact_description": intervention["impact_description"],
+                "reportable_value": intervention["reportable_value"],
             }
 
-            compact_guard_anchor = _compact_intervention_anchor(
-                intervention
-            )
+            if emit_event is not None:
+                if state is not None:
+                    state["interventions_started"] = int(state.get("interventions_started", 0)) + 1
+                start_pct = 75 + round(((intervention_index * SPRINT_COUNT) / total_outputs_expected) * 20)
+                yield emit_event(
+                    "intervention_started",
+                    intervention_index=intervention_index,
+                    output_index=None,
+                    total_interventions=total_interventions,
+                    expected_outputs_count=SPRINT_COUNT,
+                    progress_percent=min(95, max(75, int(start_pct))),
+                    intervention=dict(intervention_header),
+                )
 
-            for missing_n in range(1, SPRINT_COUNT + 1):
-                if missing_n in by_sprint:
-                    continue
+            archetype = _intervention_archetype(intervention)
+            if archetype == "measurement":
+                raw_units = _measurement_plan(intervention)
+            elif archetype == "education":
+                raw_units = _education_plan(intervention)
+            elif archetype == "social_support":
+                raw_units = _social_support_plan(intervention)
+            elif archetype == "integration":
+                raw_units = _integration_plan(intervention)
+            elif archetype == "funding":
+                raw_units = _funding_plan(intervention)
+            elif archetype == "partnership":
+                raw_units = _partnership_plan(intervention)
+            else:
+                raw_units = _generic_plan(intervention)
 
-                by_sprint[missing_n] = {
-                    "_sprint": missing_n,
-                    "text": (
-                        f"اكتمل مخرج تنفيذي موثق ضمن "
-                        f"«{compact_guard_anchor}» وأصبح قابلًا للتحقق."
-                    ),
-                    "results": [
-                        {
-                            "text": (
-                                f"إعداد مخرج تنفيذي موثق وربطه "
-                                f"بـ«{compact_guard_anchor}»."
-                            )
-                        }
-                    ],
-                    "_hard_safe": True,
-                }
+            raw_by_sprint = {
+                int(unit.get("_sprint") or 0): unit
+                for unit in (raw_units or [])
+                if isinstance(unit, dict) and 1 <= int(unit.get("_sprint") or 0) <= SPRINT_COUNT
+            }
+            compact_guard_anchor = _compact_intervention_anchor(intervention)
 
-            plan["outputs"] = [
-                by_sprint[n]
-                for n in range(1, SPRINT_COUNT + 1)
-            ]
+            anchored_units: List[Dict[str, Any]] = []
+            clean_outputs: List[Dict[str, Any]] = []
 
-            # New contract: OUTPUT is the artifact; RESULT is the expected
-            # consequence. Map V8's legacy internal labels at the API boundary.
-            # Do not alter the successful V8 deterministic weekly composer.
-            clean_outputs = [
-                self._screen3_v8_week_to_new_contract(unit)
-                for unit in plan["outputs"]
-            ]
-            interventions.append({
+            for sprint_num in range(1, SPRINT_COUNT + 1):
+                output_index = sprint_num - 1
+                if state is not None:
+                    state["output_index"] = output_index
+
+                raw_unit = raw_by_sprint.get(sprint_num)
+                if raw_unit is not None:
+                    anchored_unit = _anchor_deterministic_plan_to_intervention(
+                        [raw_unit],
+                        intervention,
+                    )[0]
+                else:
+                    anchored_unit = {
+                        "_sprint": sprint_num,
+                        "text": (
+                            f"اكتمل مخرج تنفيذي موثق ضمن "
+                            f"«{compact_guard_anchor}» وأصبح قابلًا للتحقق."
+                        ),
+                        "results": [
+                            {
+                                "text": (
+                                    f"إعداد مخرج تنفيذي موثق وربطه "
+                                    f"بـ«{compact_guard_anchor}»."
+                                )
+                            }
+                        ],
+                        "_hard_safe": True,
+                    }
+
+                projected_output = self._screen3_v8_week_to_new_contract(anchored_unit)
+                anchored_units.append(anchored_unit)
+                clean_outputs.append(projected_output)
+
+                if emit_event is not None:
+                    if state is not None:
+                        state["outputs_completed"] = int(state.get("outputs_completed", 0)) + 1
+                    out_pct = 75 + round(
+                        (((intervention_index * SPRINT_COUNT) + sprint_num) / total_outputs_expected) * 20
+                    )
+                    yield emit_event(
+                        "output_completed",
+                        intervention_index=intervention_index,
+                        output_index=output_index,
+                        sprint_number=sprint_num,
+                        total_outputs=SPRINT_COUNT,
+                        progress_percent=min(95, max(75, int(out_pct))),
+                        output=projected_output,
+                    )
+
+            plan = {
+                "outputs": list(anchored_units),
+                "raw": "",
+            }
+            errors, bad = sprint_quality_errors(plan, intervention)
+            hard_safe_replacements: List[int] = []
+            replaced_output_indices: List[int] = []
+
+            if errors and bad:
+                compact = _compact_intervention_anchor(intervention)
+                for n in sorted(bad):
+                    if not (1 <= n <= SPRINT_COUNT):
+                        continue
+                    artifact = artifact_by_week.get(n, "مخرج تنفيذي موثق")
+                    replacement_unit = {
+                        "_sprint": n,
+                        "text": (
+                            f"اكتمل {artifact} الخاص بـ«{compact}» وأصبح "
+                            "قابلًا للاستخدام والتحقق."
+                        ),
+                        "results": [
+                            {
+                                "text": (
+                                    f"إعداد {artifact} وربطه مباشرة "
+                                    f"بـ«{compact}» وبالمعطيات المتاحة "
+                                    "في الحالة."
+                                )
+                            },
+                            {
+                                "text": (
+                                    f"توثيق دليل التحقق والمسؤولية "
+                                    f"المرتبطة بـ{artifact} ضمن «{compact}»."
+                                )
+                            },
+                        ],
+                        "_composer": True,
+                        "_hard_safe": True,
+                    }
+                    anchored_units[n - 1] = replacement_unit
+                    replacement_output = self._screen3_v8_week_to_new_contract(replacement_unit)
+                    clean_outputs[n - 1] = replacement_output
+                    hard_safe_replacements.append(n)
+                    replaced_output_indices.append(n - 1)
+
+                    if emit_event is not None:
+                        if state is not None:
+                            state["replaced_outputs_count"] = int(state.get("replaced_outputs_count", 0)) + 1
+                        yield emit_event(
+                            "output_replaced",
+                            intervention_index=intervention_index,
+                            output_index=n - 1,
+                            sprint_number=n,
+                            revision=2,
+                            reason="hard_safe_quality_correction",
+                            quality_issues=list(errors[:5]),
+                            output=replacement_output,
+                        )
+
+                plan["outputs"] = list(anchored_units)
+                errors, bad = sprint_quality_errors(plan, intervention)
+
+            chunk_debug = {
+                "architecture": "deterministic_artifact_composer_v7_non_fatal",
+                "archetype": archetype,
+                "model_calls": 0,
+                "fallback_sprints": sorted(set(hard_safe_replacements)),
+                "fallback_count": len(set(hard_safe_replacements)),
+                "quality_notes_after_hard_safe": errors,
+            }
+
+            intervention_obj = {
                 "title": intervention["title"],
                 "confidence_level": intervention["confidence_level"],
                 "impact_description": intervention["impact_description"],
                 "reportable_value": intervention["reportable_value"],
                 "outputs": clean_outputs,
-            })
+            }
+            interventions.append(intervention_obj)
             plan_debug.append({
                 "intervention_index": idx,
                 "title": intervention.get("title"),
@@ -5772,6 +6112,35 @@ class AtharCouncilEngine:
                 "fallback_sprints": chunk_debug.get("fallback_sprints"),
                 "fallback_count": chunk_debug.get("fallback_count"),
             })
+
+            if state is not None:
+                state["output_index"] = None
+            if emit_event is not None:
+                if state is not None:
+                    state["interventions_completed"] = int(state.get("interventions_completed", 0)) + 1
+                done_pct = 75 + round((((intervention_index + 1) * SPRINT_COUNT) / total_outputs_expected) * 20)
+                yield emit_event(
+                    "intervention_completed",
+                    intervention_index=intervention_index,
+                    output_index=None,
+                    total_interventions=total_interventions,
+                    outputs_count=len(clean_outputs),
+                    replaced_output_indices=list(replaced_output_indices),
+                    progress_percent=min(95, max(75, int(done_pct))),
+                    intervention=intervention_obj,
+                )
+
+        if state is not None:
+            state["stage"] = "finalization"
+            state["intervention_index"] = None
+            state["output_index"] = None
+        if emit_event is not None:
+            yield emit_event(
+                "progress",
+                stage="finalizing",
+                progress_percent=95,
+                message="جاري تجميع محضر المجلس الاستشاري والتحقق من العقد النهائي.",
+            )
 
         # Pair every Specialist opinion with a genuinely advisor-specific Meta
         # review produced in Phase A, then close with the portfolio synthesis.
@@ -7042,4 +7411,170 @@ class AtharCouncilEngine:
                 "status": "FAILED",
                 "error": message[:1600] or "Screen 3 advisory request failed.",
             }
+
+    def consult_stream(self, request: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        """Progressive streaming generator for Screen 3 kind='generate'."""
+        raw_req = request if isinstance(request, dict) else {}
+        run_id = str(raw_req.get("run_id") or "").strip() or f"run-{uuid.uuid4()}"
+        consultation_id = raw_req.get("consultation_id")
+        sequence = 0
+        non_fatal_errors_count = 0
+        state: Dict[str, Any] = {
+            "stage": "validation",
+            "intervention_index": None,
+            "output_index": None,
+            "interventions_started": 0,
+            "interventions_completed": 0,
+            "outputs_completed": 0,
+            "replaced_outputs_count": 0,
+        }
+
+        def emit(
+            event_type: str,
+            *,
+            intervention_index: Optional[int] = None,
+            output_index: Optional[int] = None,
+            **extra: Any,
+        ) -> Dict[str, Any]:
+            nonlocal sequence, non_fatal_errors_count
+            sequence += 1
+            if event_type == "non_fatal_error":
+                non_fatal_errors_count += 1
+            return self._make_stream_event(
+                run_id,
+                consultation_id,
+                sequence,
+                event_type,
+                intervention_index=intervention_index,
+                output_index=output_index,
+                **extra,
+            )
+
+        try:
+            if not isinstance(request, dict):
+                raise ValueError("advisory_consultation request must be a JSON object.")
+            if str(request.get("type") or "").strip() != "advisory_consultation":
+                raise ValueError("type must be advisory_consultation.")
+            if str(request.get("topic") or "").strip() != "interventions":
+                raise ValueError("topic must be interventions.")
+
+            kind = str(request.get("kind") or "generate").strip().lower()
+            if kind != "generate":
+                raise ValueError("Streaming is supported only for Screen 3 kind='generate'.")
+
+            print("[council] code_version=screen3-v8-restored-contract-bridge-streaming", flush=True)
+            debug = bool(request.get("debug") or self._payload(request).get("debug"))
+            total_start = time.perf_counter()
+            selected = self._resolve_selected_advisors(request)
+
+            yield emit(
+                "progress",
+                stage="run_started",
+                progress_percent=0,
+                message="بدأ تشغيل المجلس الاستشاري لتوليد التدخلات والمخرجات.",
+                details={"selected_advisor_count": len(selected)},
+            )
+
+            state["stage"] = "specialists"
+            yield emit(
+                "progress",
+                stage="specialists_started",
+                progress_percent=5,
+                message=f"جاري تشغيل {len(selected)} مستشارين متخصصين.",
+                details={
+                    "total_specialists": len(selected),
+                    "advisor_ids": self._backend_advisor_ids(selected),
+                },
+            )
+
+            advisor_timings: Dict[str, float] = {}
+            batch_timings: List[Dict[str, Any]] = []
+            advisor_outputs = yield from self._run_specialists_stream(
+                request,
+                selected,
+                advisor_timings,
+                batch_timings,
+                emit_event=emit,
+            )
+
+            yield emit(
+                "progress",
+                stage="specialists_completed",
+                progress_percent=45,
+                message="اكتملت آراء المستشارين المتخصصين.",
+                details={"completed_specialists": len(advisor_outputs)},
+            )
+
+            resolved_meta = self._resolve_meta_advisor(request)
+            print(
+                f"[council] Starting {resolved_meta['slug']} synthesis for {len(advisor_outputs)} opinion(s)...",
+                flush=True,
+            )
+            meta_started = time.perf_counter()
+            public_result = yield from self._run_meta_stream(
+                request,
+                advisor_outputs,
+                emit_event=emit,
+                state=state,
+            )
+            meta_elapsed = time.perf_counter() - meta_started
+            self._validate_screen3_public_response(public_result)
+
+            total_elapsed = time.perf_counter() - total_start
+            print(f"[council] Finished generate (stream) in {total_elapsed:.2f}s", flush=True)
+
+            interventions = public_result["suggestion"]["interventions"]
+            completed_payload: Dict[str, Any] = {
+                "status": "COMPLETED",
+                "progress_percent": 100,
+                "summary": {
+                    "interventions_count": len(interventions),
+                    "outputs_per_intervention": [len(x["outputs"]) for x in interventions],
+                    "total_outputs": sum(len(x["outputs"]) for x in interventions),
+                    "non_fatal_errors_count": non_fatal_errors_count,
+                    "replaced_outputs_count": state["replaced_outputs_count"],
+                },
+                "result": public_result,
+            }
+            if debug:
+                completed_payload["debug_info"] = {
+                    "mode": "generate",
+                    "selected_advisor_ids": self._backend_advisor_ids(selected),
+                    "advisor_outputs_internal": advisor_outputs,
+                    "meta_debug": getattr(self, "_last_meta_debug", {}),
+                    "timings_seconds": {
+                        "advisors": advisor_timings,
+                        **({"specialist_batches": batch_timings} if batch_timings else {}),
+                        "meta": round(meta_elapsed, 3),
+                        "total": round(total_elapsed, 3),
+                    },
+                }
+
+            yield emit("completed", **completed_payload)
+
+        except Exception as exc:
+            message = re.sub(r"\s+", " ", str(exc or "Unknown error")).strip()
+            print(f"[council] STREAM FAILED at stage={state['stage']}: {message}", flush=True)
+            is_validation = isinstance(exc, ValueError) and state["stage"] == "validation"
+            code = "INVALID_REQUEST" if is_validation else (
+                "RUNTIME_OUT_OF_MEMORY" if "OutOfMemoryError" in type(exc).__name__ else "STREAM_GENERATION_FAILED"
+            )
+            yield emit(
+                "failed",
+                intervention_index=state["intervention_index"],
+                output_index=state["output_index"],
+                status="FAILED",
+                failure={
+                    "code": code,
+                    "stage": state["stage"],
+                    "message": message[:1600] or "Screen 3 streaming request failed.",
+                    "recoverable": False,
+                    "retryable": not is_validation,
+                    "partial_state": {
+                        "interventions_started": state["interventions_started"],
+                        "interventions_completed": state["interventions_completed"],
+                        "outputs_completed": state["outputs_completed"],
+                    },
+                },
+            )
 

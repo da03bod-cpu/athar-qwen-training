@@ -14390,6 +14390,11 @@ def advisory_consultation_inference(job_input):
     return engine.consult(job_input)
 
 
+def advisory_consultation_stream(job_input):
+    engine = ensure_council_engine()
+    return engine.consult_stream(job_input)
+
+
 # =====================================================================
 # Continual Learning + Specialist V2
 # =====================================================================
@@ -18383,6 +18388,20 @@ def _handler_impl(job):
                     },
                 },
                 "single_output_regeneration_supported": True,
+                "screen3_streaming_supported": True,
+                "screen3_stream_schema_version": "screen3_stream_v1",
+                "screen3_stream_opt_in_field": "stream",
+                "screen3_stream_events": [
+                    "progress",
+                    "intervention_started",
+                    "output_completed",
+                    "output_replaced",
+                    "intervention_completed",
+                    "completed",
+                    "non_fatal_error",
+                    "failed",
+                ],
+                "return_aggregate_stream": True,
                 "grounded_numbers_only": True,
                 "internal_meta_enrichment": {
                     "attribution": True,
@@ -18710,6 +18729,130 @@ def handler(job):
             }), flush=True)
 
 
+def _is_screen3_streaming_request(job_input):
+    if not isinstance(job_input, dict):
+        return False
+    if job_input.get("type") != "advisory_consultation":
+        return False
+    if str(job_input.get("topic") or "").strip() != "interventions":
+        return False
+    if job_input.get("preflight", False):
+        return False
+    kind = str(job_input.get("kind") or "generate").strip().lower()
+    if kind != "generate":
+        return False
+    if job_input.get("is_output_regeneration"):
+        return False
+    inner = job_input.get("input")
+    if isinstance(inner, dict) and inner.get("is_output_regeneration"):
+        return False
+    return job_input.get("stream") is True
+
+
+def stream_handler(job):
+    """RunPod generator wrapper supporting progressive Screen 3 streaming.
+
+    When input.stream is True on Screen 3 generate (topic='interventions',
+    kind='generate'), yields structured screen3_stream_v1 events incrementally.
+    For all other requests, delegates to handler(job) and yields its single
+    legacy response without altering behavior.
+    """
+    job_input = job.get("input", {}) if isinstance(job, dict) else {}
+    if not _is_screen3_streaming_request(job_input):
+        yield handler(job)
+        return
+
+    trace_context = _council_trace(job)
+    started = time.perf_counter()
+    outcome = "exception"
+    events_emitted = 0
+    last_event_type = None
+    completed_result = None
+
+    if trace_context is not None:
+        print(
+            "[council-trace] "
+            + json.dumps({**trace_context, "event": "worker_started", "stream": True}),
+            flush=True,
+        )
+
+    try:
+        for event in advisory_consultation_stream(job_input):
+            if isinstance(event, dict):
+                event.pop("error", None)
+                last_event_type = event.get("event")
+                if last_event_type == "completed" and isinstance(event.get("result"), dict):
+                    completed_result = event["result"]
+            events_emitted += 1
+            yield event
+
+        if last_event_type == "completed":
+            outcome = "completed"
+        elif last_event_type == "failed":
+            outcome = "application_failed"
+        else:
+            outcome = "returned"
+
+        if completed_result is not None:
+            try:
+                _log_consultation_for_learning(job_input, completed_result)
+            except Exception as log_exc:
+                print(
+                    f"[ATHAR_BOOT] Streaming continual log skipped: {type(log_exc).__name__}: {log_exc}",
+                    flush=True,
+                )
+
+    except Exception as exc:
+        trace = traceback.format_exc()
+        print(
+            f"[ATHAR_BOOT] Streaming job failed but worker remains alive: "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        print(trace[-12000:], flush=True)
+        run_id = str(job_input.get("run_id") or "").strip() or f"run-{uuid.uuid4()}"
+        seq = events_emitted + 1
+        outcome = "application_failed"
+        yield {
+            "schema_version": "screen3_stream_v1",
+            "event": "failed",
+            "run_id": run_id,
+            "consultation_id": job_input.get("consultation_id"),
+            "event_id": f"{run_id}:evt:{seq:04d}",
+            "sequence": seq,
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "intervention_index": None,
+            "output_index": None,
+            "status": "FAILED",
+            "failure": {
+                "code": "STREAM_EXECUTION_ERROR",
+                "stage": "worker_stream",
+                "message": (re.sub(r"\s+", " ", f"{type(exc).__name__}: {exc}").strip())[:1600],
+                "recoverable": False,
+                "retryable": True,
+                "partial_state": {
+                    "interventions_started": 0,
+                    "interventions_completed": 0,
+                    "outputs_completed": 0,
+                },
+            },
+        }
+    finally:
+        if trace_context is not None:
+            print(
+                "[council-trace] "
+                + json.dumps({
+                    **trace_context,
+                    "event": "worker_finished",
+                    "stream": True,
+                    "outcome": outcome,
+                    "events_emitted": events_emitted,
+                    "elapsed_seconds": round(time.perf_counter() - started, 3),
+                }),
+                flush=True,
+            )
+
+
 def main():
     print(
         f"[ATHAR_BOOT] Booting {BOOT_VERSION}; "
@@ -18722,7 +18865,8 @@ def main():
     )
 
     runpod.serverless.start({
-        "handler": handler
+        "handler": stream_handler,
+        "return_aggregate_stream": True,
     })
 
 
