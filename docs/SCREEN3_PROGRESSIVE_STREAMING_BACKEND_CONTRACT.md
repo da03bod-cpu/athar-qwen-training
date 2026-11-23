@@ -54,9 +54,10 @@ No yielded event object ever contains a top-level `"error"` key. In `runpod==2.4
 6. `progress` (`stage="strategy_synthesis_started"`, `progress_percent=65`) -> optional `non_fatal_error` (`code="STRATEGY_CANDIDATE_FALLBACK"`) -> `progress` (`stage="strategy_synthesis_completed"`, `progress_percent=75`)
 7. For each approved intervention `i` (`0 .. total_interventions - 1`, where `total_interventions` is `2` or `3`):
    - `intervention_started` (`intervention_index=i`, `expected_outputs_count=12`, `intervention={title, confidence_level, impact_description, reportable_value}`)
-   - For each sprint `j` (`0 .. 11`, `sprint_number = j + 1`):
-     - `output_completed` (`intervention_index=i`, `output_index=j`, `sprint_number=j+1`, `total_outputs=12`, `output={"text": ..., "results": [{"text": ...}, ...]}`) — emitted immediately upon projection before sprint `j + 1` begins
-   - Zero or more `output_replaced` (`intervention_index=i`, `output_index=j`, `revision=2`, `reason="hard_safe_quality_correction"`, `output={...}`) if cross-sprint quality validation replaces a sprint with its hard-safe grounded deliverable
+   - **Lazy sequential per-output loop** (`j = 0 .. 11`, `sprint_number = j + 1`):
+     1. `_generate_screen3_output_for_sprint` composes, anchors, and runs single-sprint V8 quality/grounding validation on **only** sprint `j + 1` (falling back to the hard-safe grounded sprint artifact prior to emission if that single sprint fails V8 validation).
+     2. `output_completed` (`intervention_index=i`, `output_index=j`, `sprint_number=j+1`, `total_outputs=12`, `output={"text": ..., "results": [{"text": ...}, ...]}`) is **immediately yielded** before sprint `j + 2` begins generation.
+   - After all 12 outputs of intervention `i` are generated and yielded, cross-output V8 validation (`sprint_quality_errors`) runs across the 12 outputs; zero or more `output_replaced` events (`intervention_index=i`, `output_index=j`, `revision=2`, `reason="hard_safe_quality_correction"`, `output={...}`) are emitted for any cross-sprint duplicates or template collapse.
    - `intervention_completed` (`intervention_index=i`, `outputs_count=12`, `replaced_output_indices=[...]`, `intervention={title, confidence_level, impact_description, reportable_value, outputs: [...]}`)
 8. `progress` (`stage="finalizing"`, `progress_percent=95`)
 9. Terminal event:

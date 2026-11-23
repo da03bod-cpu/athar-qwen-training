@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import time
 import types
 import unittest
 from contextlib import redirect_stdout
@@ -372,45 +373,26 @@ class TestScreen3Streaming(unittest.TestCase):
         self.assertEqual(stream_events[-1]["result"], legacy_res)
 
     def test_output_replaced_emitted_when_hard_safe_correction_triggers(self):
-        # Use a generic title that causes cross-sprint template triggers or force one bad unit
-        # via a slight patch to _screen3_v8_week_to_new_contract? No, sprint_quality_errors checks
-        # anchored_units before projection. We can force one weak/short unit in the first call
-        # or patch _anchor_deterministic_plan_to_intervention? Actually _anchor is nested inside _run_meta_stream.
-        # Even cleaner: use a strategy title whose units trigger sprint_quality_errors (e.g. duplicate first word or short),
-        # OR verify with a title that forces hard-safe replacement!
-        # Let's craft a strategy title containing generic words where generic plan triggers hard-safe, OR verify via
-        # checking _compact_intervention_anchor / broken_or_placeholder:
-        # Actually, let's check: if TITLE has English/Latin or if a unit is short? No, _anchor cleans it.
-        # What triggers sprint_quality_errors after _anchor?
-        # 1) "roadmap overuses the same leading action" (5+ sprints starting with same leading verb like إعداد)
-        # 2) near-duplicate results (>= 0.84 similarity)
-        # Let's test with a clean title that produces a generic plan? No, _generic_plan uses varied phases.
-        # Let's verify using a request whose goal/title causes repeated words or test _run_meta_stream directly:
-        # Actually, `_anchor_deterministic_plan_to_intervention` calls `re.sub` and keeps `text` intact. If `programs` has
-        # a huge repeated string or if we test via a minimal subclass/patch on `self._normalize_strategy_arabic`? No,
-        # `_normalize_strategy_arabic` is nested too. Wait: `self._clean_meta_public_text` IS a method on `self`!
-        # We can inject a duplicate text on sprint 1 and 2 via `self._clean_meta_public_text` on one specific call!
         engine = _build_mock_engine()
-        orig_clean = engine._clean_meta_public_text
-        seen_calls = {"count": 0}
+        orig_gen = engine._generate_screen3_output_for_sprint
 
-        def force_duplicate_once(value, request):
-            txt = orig_clean(value, request)
-            # Trigger duplicate result on sprint 1 & 2 of intervention 0 during anchoring
-            if txt.startswith("توثقت نقطة البداية ومصادر البيانات"):
-                seen_calls["count"] += 1
-                return "اكتملت مراجعة خط الأساس لقياس الأثر في مشروع النقل المدرسي التنموي."
-            if txt.startswith("اعتمدت أسئلة القياس وقاموس المؤشرات"):
-                seen_calls["count"] += 1
-                return "اكتملت مراجعة خط الأساس لقياس الأثر في مشروع النقل المدرسي التنموي."
-            return txt
+        def inject_cross_sprint_duplicate(**kwargs):
+            anchored_unit, projected_output, was_hard_safe = orig_gen(**kwargs)
+            if kwargs["intervention_index"] == 0 and kwargs["sprint_number"] in (1, 2):
+                dup_result = "توثقت نقطة البداية ومصادر البيانات لقياس أثر مشروع النقل المدرسي التنموي."
+                anchored_unit = dict(anchored_unit)
+                anchored_unit["text"] = dup_result
+                projected_output = dict(projected_output)
+                projected_output["results"] = [{"text": dup_result}]
+            return anchored_unit, projected_output, was_hard_safe
 
-        engine._clean_meta_public_text = force_duplicate_once
+        engine._generate_screen3_output_for_sprint = inject_cross_sprint_duplicate
         with patch.dict(os.environ, {"COUNCIL_SPECIALIST_BATCH_SIZE": "2"}), redirect_stdout(io.StringIO()):
             events = list(engine.consult_stream(_make_sample_request(stream=True)))
 
         replaced = [e for e in events if e["event"] == "output_replaced"]
         self.assertGreaterEqual(len(replaced), 2)
+        self.assertEqual([r["output_index"] for r in replaced[:2]], [0, 1])
         for r in replaced:
             self.assertEqual(r["revision"], 2)
             self.assertEqual(r["reason"], "hard_safe_quality_correction")
@@ -636,6 +618,136 @@ class TestScreen3Streaming(unittest.TestCase):
         p1_pre = handler.handler({"id": "p-p1", "input": {"type": "stakeholder_category_extraction", "preflight": True}})
         self.assertEqual(p1_pre["status"], "OK")
         self.assertEqual(p1_pre["type"], "stakeholder_category_extraction")
+
+    def test_true_lazy_per_output_generation_before_next_output(self):
+        """Prove generate_output(k) -> yield_output(k) happens strictly before k+1 is generated."""
+        engine = _build_mock_engine()
+        req = _make_sample_request(stream=True)
+
+        trace = []
+        generated_by_iv = {0: [], 1: []}
+        orig_gen = engine._generate_screen3_output_for_sprint
+
+        def instrumented_gen(**kwargs):
+            iv_idx = kwargs["intervention_index"]
+            sprint_num = kwargs["sprint_number"]
+            trace.append(("generate_output", iv_idx, sprint_num))
+            generated_by_iv[iv_idx].append(sprint_num)
+            return orig_gen(**kwargs)
+
+        events = []
+        with patch.object(engine, "_generate_screen3_output_for_sprint", side_effect=instrumented_gen), \
+                patch.dict(os.environ, {"COUNCIL_SPECIALIST_BATCH_SIZE": "2"}), \
+                redirect_stdout(io.StringIO()):
+            for evt in engine.consult_stream(req):
+                events.append(evt)
+                if evt.get("event") == "output_completed":
+                    iv_idx = evt["intervention_index"]
+                    out_idx = evt["output_index"]
+                    sprint_num = out_idx + 1
+                    trace.append(("yield_output", iv_idx, sprint_num))
+
+                    # At the exact instant Output 1 of Intervention 0 is emitted:
+                    if iv_idx == 0 and out_idx == 0:
+                        self.assertNotIn(("generate_output", 0, 2), trace)
+                        self.assertNotIn(("generate_output", 0, 12), trace)
+                        self.assertEqual(generated_by_iv[0], [1])
+                        self.assertEqual(generated_by_iv[1], [])
+
+                    # For every output k, only 1..k of this intervention have been generated
+                    self.assertEqual(generated_by_iv[iv_idx], list(range(1, sprint_num + 1)))
+                    # Complete output + results present on the event
+                    self.assertTrue(evt["output"]["text"].strip())
+                    self.assertTrue(1 <= len(evt["output"]["results"]) <= 3)
+
+        expected_trace = []
+        for iv_idx in (0, 1):
+            for sprint_num in range(1, 13):
+                expected_trace.append(("generate_output", iv_idx, sprint_num))
+                expected_trace.append(("yield_output", iv_idx, sprint_num))
+        self.assertEqual(trace, expected_trace)
+
+        completed = events[-1]
+        self.assertEqual(completed["event"], "completed")
+        self.assertEqual(len(completed["result"]["suggestion"]["interventions"]), 2)
+        for iv in completed["result"]["suggestion"]["interventions"]:
+            self.assertEqual(len(iv["outputs"]), 12)
+
+    def test_streaming_delivers_outputs_incrementally_during_delayed_generation(self):
+        """With simulated per-output generation delay in the test only, prove events arrive progressively."""
+        engine = _build_mock_engine()
+        orig_gen = engine._generate_screen3_output_for_sprint
+
+        def delayed_gen(**kwargs):
+            time.sleep(0.025)
+            return orig_gen(**kwargs)
+
+        deliveries = []
+        sent_results = []
+        t0 = time.perf_counter()
+
+        async def timed_stream_result(session, job_data, job):
+            deliveries.append((time.perf_counter() - t0, job_data["output"]))
+
+        async def fake_send_result(session, job_data, job, is_stream=False):
+            sent_results.append((time.perf_counter() - t0, job_data, is_stream))
+
+        config = {"handler": handler.stream_handler, "return_aggregate_stream": True}
+        stream_job = {"id": "rp-timed-stream", "input": _make_sample_request(stream=True)}
+
+        with patch.object(engine, "_generate_screen3_output_for_sprint", side_effect=delayed_gen), \
+                patch.object(handler, "ensure_council_engine", return_value=engine), \
+                patch.object(handler, "_log_consultation_for_learning"), \
+                patch.object(rp_job, "stream_result", side_effect=timed_stream_result), \
+                patch.object(rp_job, "send_result", side_effect=fake_send_result), \
+                patch.dict(os.environ, {"COUNCIL_SPECIALIST_BATCH_SIZE": "2"}), \
+                redirect_stdout(io.StringIO()):
+            _run_coro(rp_job.handle_job(Mock(), config, stream_job))
+
+        total_elapsed = sent_results[0][0]
+        output_deliveries = [
+            (ts, evt) for ts, evt in deliveries if evt.get("event") == "output_completed"
+        ]
+        self.assertEqual(len(output_deliveries), 24)
+        first_out_ts = output_deliveries[0][0]
+        last_out_ts = output_deliveries[-1][0]
+
+        # First output must arrive long before total completion (not in a burst at the end)
+        self.assertLess(first_out_ts, total_elapsed * 0.35)
+        self.assertGreaterEqual(last_out_ts - first_out_ts, 0.40)
+        # Monotonic delivery timestamps
+        timestamps = [ts for ts, _ in output_deliveries]
+        self.assertEqual(timestamps, sorted(timestamps))
+
+    def test_single_output_validation_repairs_before_emitting(self):
+        """Single-output validation catches defects before emitting output_completed."""
+        engine = _build_mock_engine()
+        orig_clean = engine._clean_meta_public_text
+
+        def inject_unsupported_number(value, request):
+            txt = orig_clean(value, request)
+            # Inject an ungrounded number into sprint 3 of measurement plan
+            if "أصبحت أدوات جمع البيانات وتعريفاتها جاهزة للاستخدام" in txt:
+                return txt + " بمشاركة 9999 متطوعًا."
+            return txt
+
+        engine._clean_meta_public_text = inject_unsupported_number
+        with patch.dict(os.environ, {"COUNCIL_SPECIALIST_BATCH_SIZE": "2"}), redirect_stdout(io.StringIO()):
+            events = list(engine.consult_stream(_make_sample_request(stream=True)))
+
+        # Sprint 3 (iv=0, out=2) was repaired BEFORE output_completed was yielded
+        out_3 = next(
+            e for e in events
+            if e["event"] == "output_completed" and e["intervention_index"] == 0 and e["output_index"] == 2
+        )
+        self.assertNotIn("9999", out_3["output"]["text"])
+        self.assertNotIn("9999", out_3["output"]["results"][0]["text"])
+        completed = events[-1]
+        self.assertEqual(completed["event"], "completed")
+        self.assertEqual(
+            completed["result"]["suggestion"]["interventions"][0]["outputs"][2],
+            out_3["output"],
+        )
 
 
 if __name__ == "__main__":

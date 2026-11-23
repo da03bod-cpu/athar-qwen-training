@@ -29,9 +29,9 @@ With progressive streaming enabled (`"stream": true` in the RunPod `input` paylo
 2. Instead of waiting for `/status/{job_id}` to reach `COMPLETED`, Laravel polls **`GET /v2/{ENDPOINT_ID}/stream/{job_id}`** on a short interval (e.g. every `1.5s–2s`).
 3. RunPod returns incremental chunks (`stream[]`) as soon as the worker `yield`s each event:
    - Progress updates during Specialist execution, Meta review, and strategy synthesis.
-   - `intervention_started` with the intervention metadata (`title`, `confidence_level`, `impact_description`, `reportable_value`) before its outputs are built.
-   - `output_completed` **one by one** (12 times per intervention), each containing one complete output (`text` + `results[]`), emitted before the next output is generated.
-   - Optional `output_replaced` if post-generation cross-sprint quality validation replaces an output with a grounded correction.
+   - `intervention_started` with the intervention metadata (`title`, `confidence_level`, `impact_description`, `reportable_value`) before any of its outputs are generated.
+   - `output_completed` **lazily, one by one** (12 times per intervention): Output `k` is generated, validated against V8 single-output quality/grounding checks (repaired before emission if needed), and **immediately yielded** before Output `k + 1` begins generation. Each event contains one complete output (`text` + `results[]`).
+   - Optional `output_replaced` after Output 12 if cross-output quality validation (e.g., cross-sprint duplication or leading-verb collapse) replaces an earlier emitted output with a grounded correction.
    - `intervention_completed` once all 12 outputs of that intervention are finalized.
    - `completed` containing the exact final Screen 3 response payload.
    - `non_fatal_error` (recoverable warnings that do not stop the run) or `failed` (terminal error with partial state).
@@ -317,8 +317,9 @@ Emitted once for each approved intervention before its 12 outputs are generated.
 ```
 
 #### (3) `output_completed`
-Emitted immediately after each individual output (1..12) is generated and projected. Contains **one complete output and all its results**.
+Emitted **immediately** after each individual output (`1..12`) is lazily generated, single-output validated (using V8 grounding/numeric/anchoring checks), and projected — **before** the next output (`k + 1`) starts generation. Contains **one complete output and all its results**.
 
+- Timing & Validation Guarantee: Single-output defects (such as unsupported numbers or broken anchoring) are repaired **prior to emission**, so every `output_completed` arrives already validated.
 - Additional fields: `sprint_number` (`integer 1..12`), `total_outputs` (`integer`, always `12`), `progress_percent` (`integer`), `output` (`object`: `{"text": string, "results": [{"text": string}, ...]}` with 1–3 results).
 
 ```json
@@ -347,8 +348,9 @@ Emitted immediately after each individual output (1..12) is generated and projec
 ```
 
 #### (4) `output_replaced`
-Emitted after an intervention's 12 outputs if cross-sprint quality validation detects an issue (e.g., duplication or broken phrasing) and replaces the affected output at `(intervention_index, output_index)` with its grounded hard-safe version.
+Emitted after an intervention's 12 outputs have been emitted if **cross-output** quality validation (e.g., cross-sprint near-duplication or repeated leading action verbs across 5+ sprints) replaces an affected output at `(intervention_index, output_index)` with its grounded hard-safe version.
 
+- Laravel Handling Requirement: Upsert `intervention_outputs` by `(intervention_id, order_index)` and atomically replace `intervention_output_results` for that `output_id` (matching `onOutputUpsert()` in Section D). The schema is identical to `output_completed` plus `revision`, `reason`, and `quality_issues`.
 - Additional fields: `sprint_number` (`integer 1..12`), `revision` (`integer`, `2`), `reason` (`string`, `"hard_safe_quality_correction"`), `quality_issues` (`list<string>`), `output` (`object`: `{"text": string, "results": [{"text": string}, ...]}`).
 
 ```json
