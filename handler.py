@@ -14392,6 +14392,9 @@ def advisory_consultation_inference(job_input):
 
 def advisory_consultation_stream(job_input):
     engine = ensure_council_engine()
+    if job_input.get("topic") == "roadmap":
+        from handler_roadmap import consult_roadmap_stream
+        return consult_roadmap_stream(engine, job_input)
     return engine.consult_stream(job_input)
 
 
@@ -18316,6 +18319,22 @@ def _handler_impl(job):
                 "sprint_max": 12,
                 "sprint_working_days": 5,
                 "response_contract": "athar_screen5_roadmap_v1",
+                "stream_supported": True,
+                "stream_schema_version": "screen5_stream_v1",
+                "stream_events": [
+                    "progress",
+                    "sprint_started",
+                    "sprint_header_completed",
+                    "task_completed",
+                    "indicator_completed",
+                    "task_replaced",
+                    "indicator_replaced",
+                    "sprint_completed",
+                    "sprint_replaced",
+                    "completed",
+                    "non_fatal_error",
+                    "failed",
+                ],
             }
         return advisory_consultation_inference(job_input)
 
@@ -18749,16 +18768,35 @@ def _is_screen3_streaming_request(job_input):
     return job_input.get("stream") is True
 
 
+def _is_screen5_streaming_request(job_input):
+    if not isinstance(job_input, dict):
+        return False
+    if job_input.get("type") != "advisory_consultation":
+        return False
+    if str(job_input.get("topic") or "").strip() != "roadmap":
+        return False
+    if job_input.get("preflight", False):
+        return False
+    kind = str(job_input.get("kind") or "generate").strip().lower()
+    if kind != "generate":
+        return False
+    return job_input.get("stream") is True
+
+
 def stream_handler(job):
-    """RunPod generator wrapper supporting progressive Screen 3 streaming.
+    """RunPod generator wrapper supporting progressive Screen 3 and Screen 5 streaming.
 
     When input.stream is True on Screen 3 generate (topic='interventions',
     kind='generate'), yields structured screen3_stream_v1 events incrementally.
+    When input.stream is True on Screen 5 generate (topic='roadmap',
+    kind='generate'), yields structured screen5_stream_v1 events incrementally.
     For all other requests, delegates to handler(job) and yields its single
     legacy response without altering behavior.
     """
     job_input = job.get("input", {}) if isinstance(job, dict) else {}
-    if not _is_screen3_streaming_request(job_input):
+    is_screen3 = _is_screen3_streaming_request(job_input)
+    is_screen5 = _is_screen5_streaming_request(job_input)
+    if not is_screen3 and not is_screen5:
         yield handler(job)
         return
 
@@ -18793,7 +18831,7 @@ def stream_handler(job):
         else:
             outcome = "returned"
 
-        if completed_result is not None:
+        if is_screen3 and completed_result is not None:
             try:
                 _log_consultation_for_learning(job_input, completed_result)
             except Exception as log_exc:
@@ -18810,33 +18848,63 @@ def stream_handler(job):
             flush=True,
         )
         print(trace[-12000:], flush=True)
-        run_id = str(job_input.get("run_id") or "").strip() or f"run-{uuid.uuid4()}"
+        run_id = str(job_input.get("run_id") or "").strip() or (
+            f"run5-{uuid.uuid4().hex[:12]}" if is_screen5 else f"run-{uuid.uuid4()}"
+        )
         seq = events_emitted + 1
         outcome = "application_failed"
-        yield {
-            "schema_version": "screen3_stream_v1",
-            "event": "failed",
-            "run_id": run_id,
-            "consultation_id": job_input.get("consultation_id"),
-            "event_id": f"{run_id}:evt:{seq:04d}",
-            "sequence": seq,
-            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "intervention_index": None,
-            "output_index": None,
-            "status": "FAILED",
-            "failure": {
-                "code": "STREAM_EXECUTION_ERROR",
-                "stage": "worker_stream",
-                "message": (re.sub(r"\s+", " ", f"{type(exc).__name__}: {exc}").strip())[:1600],
-                "recoverable": False,
-                "retryable": True,
-                "partial_state": {
-                    "interventions_started": 0,
-                    "interventions_completed": 0,
-                    "outputs_completed": 0,
+        err_msg = (re.sub(r"\s+", " ", f"{type(exc).__name__}: {exc}").strip())[:1600]
+        now_ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        if is_screen5:
+            raw_payload = job_input.get("payload") if isinstance(job_input.get("payload"), dict) else {}
+            consultation_id = str(
+                job_input.get("consultation_id")
+                or raw_payload.get("consultation_id")
+                or job_input.get("id")
+                or run_id
+            ).strip()
+            yield {
+                "schema_version": "screen5_stream_v1",
+                "event": "failed",
+                "run_id": run_id,
+                "consultation_id": consultation_id,
+                "event_id": f"{run_id}:{seq}",
+                "sequence": seq,
+                "timestamp": now_ts,
+                "sprint_number": None,
+                "status": "FAILED",
+                "failure": {
+                    "code": "STREAM_EXECUTION_ERROR",
+                    "message": err_msg,
+                    "retryable": True,
+                    "partial_discarded": True,
                 },
-            },
-        }
+            }
+        else:
+            yield {
+                "schema_version": "screen3_stream_v1",
+                "event": "failed",
+                "run_id": run_id,
+                "consultation_id": job_input.get("consultation_id"),
+                "event_id": f"{run_id}:evt:{seq:04d}",
+                "sequence": seq,
+                "timestamp": now_ts,
+                "intervention_index": None,
+                "output_index": None,
+                "status": "FAILED",
+                "failure": {
+                    "code": "STREAM_EXECUTION_ERROR",
+                    "stage": "worker_stream",
+                    "message": err_msg,
+                    "recoverable": False,
+                    "retryable": True,
+                    "partial_state": {
+                        "interventions_started": 0,
+                        "interventions_completed": 0,
+                        "outputs_completed": 0,
+                    },
+                },
+            }
     finally:
         if trace_context is not None:
             print(

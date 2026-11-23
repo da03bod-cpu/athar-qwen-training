@@ -449,6 +449,83 @@ class AtharCouncilEngine:
         self._forbidden_token_cache[pattern] = bad
         return bad
 
+    def _build_generation_setup(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_new_tokens: int,
+        *,
+        deterministic: bool = False,
+        repetition_penalty: float = 1.05,
+        no_repeat_ngram_size: Optional[int] = None,
+        forbidden_token_regex: Optional[str] = None,
+        forbidden_phrases: Optional[List[str]] = None,
+    ) -> tuple[str, Dict[str, Any]]:
+        rendered = self._render_chat(system_prompt, user_prompt)
+        ids = self.tokenizer(
+            rendered,
+            add_special_tokens=False,
+            return_attention_mask=False,
+        )["input_ids"]
+
+        if len(ids) > MAX_MODEL_INPUT_TOKENS:
+            raise ValueError(
+                f"Input too large: {len(ids)} tokens > {MAX_MODEL_INPUT_TOKENS}. "
+                "The authoritative prompt was NOT truncated."
+            )
+
+        gen_kwargs: Dict[str, Any] = dict(
+            max_new_tokens=max_new_tokens,
+            repetition_penalty=repetition_penalty,
+            eos_token_id=self.tokenizer.eos_token_id,
+            pad_token_id=(
+                self.tokenizer.pad_token_id
+                if self.tokenizer.pad_token_id is not None
+                else self.tokenizer.eos_token_id
+            ),
+            use_cache=True,
+        )
+        if no_repeat_ngram_size:
+            gen_kwargs["no_repeat_ngram_size"] = int(no_repeat_ngram_size)
+        if deterministic:
+            gen_kwargs["do_sample"] = False
+        else:
+            gen_kwargs.update(
+                do_sample=True,
+                temperature=GEN_TEMPERATURE,
+                top_p=GEN_TOP_P,
+            )
+
+        processors = []
+        if forbidden_token_regex:
+            bad_ids = self._forbidden_token_ids(forbidden_token_regex)
+            if bad_ids:
+                processors.append(_RegexTokenBlocker(bad_ids))
+        if processors:
+            gen_kwargs["logits_processor"] = LogitsProcessorList(processors)
+
+        if forbidden_phrases:
+            sequences: List[List[int]] = []
+            seen = set()
+            for phrase in forbidden_phrases:
+                phrase = str(phrase or "").strip()
+                if not phrase:
+                    continue
+                for variant in (phrase, " " + phrase):
+                    seq = self.tokenizer(
+                        variant,
+                        add_special_tokens=False,
+                        return_attention_mask=False,
+                    )["input_ids"]
+                    key = tuple(int(x) for x in seq)
+                    if key and key not in seen:
+                        seen.add(key)
+                        sequences.append(list(key))
+            if sequences:
+                gen_kwargs["bad_words_ids"] = sequences
+
+        return rendered, gen_kwargs
+
     def _generate(
         self,
         adapter: str,
@@ -462,18 +539,16 @@ class AtharCouncilEngine:
         forbidden_token_regex: Optional[str] = None,
         forbidden_phrases: Optional[List[str]] = None,
     ) -> str:
-        rendered = self._render_chat(system_prompt, user_prompt)
-        ids = self.tokenizer(
-            rendered,
-            add_special_tokens=False,
-            return_attention_mask=False,
-        )["input_ids"]
-
-        if len(ids) > MAX_MODEL_INPUT_TOKENS:
-            raise ValueError(
-                f"Input too large: {len(ids)} tokens > {MAX_MODEL_INPUT_TOKENS}. "
-                "The authoritative prompt was NOT truncated."
-            )
+        rendered, gen_kwargs = self._build_generation_setup(
+            system_prompt,
+            user_prompt,
+            max_new_tokens,
+            deterministic=deterministic,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            forbidden_token_regex=forbidden_token_regex,
+            forbidden_phrases=forbidden_phrases,
+        )
 
         with self.model_lock:
             use_base = adapter == "base"
@@ -490,56 +565,6 @@ class AtharCouncilEngine:
                 device = next(self.model.parameters()).device
                 inputs = {k: v.to(device) for k, v in inputs.items()}
 
-                gen_kwargs = dict(
-                    max_new_tokens=max_new_tokens,
-                    repetition_penalty=repetition_penalty,
-                    eos_token_id=self.tokenizer.eos_token_id,
-                    pad_token_id=(
-                        self.tokenizer.pad_token_id
-                        if self.tokenizer.pad_token_id is not None
-                        else self.tokenizer.eos_token_id
-                    ),
-                    use_cache=True,
-                )
-                if no_repeat_ngram_size:
-                    gen_kwargs["no_repeat_ngram_size"] = int(no_repeat_ngram_size)
-                if deterministic:
-                    gen_kwargs["do_sample"] = False
-                else:
-                    gen_kwargs.update(
-                        do_sample=True,
-                        temperature=GEN_TEMPERATURE,
-                        top_p=GEN_TOP_P,
-                    )
-
-                processors = []
-                if forbidden_token_regex:
-                    bad_ids = self._forbidden_token_ids(forbidden_token_regex)
-                    if bad_ids:
-                        processors.append(_RegexTokenBlocker(bad_ids))
-                if processors:
-                    gen_kwargs["logits_processor"] = LogitsProcessorList(processors)
-
-                if forbidden_phrases:
-                    sequences: List[List[int]] = []
-                    seen = set()
-                    for phrase in forbidden_phrases:
-                        phrase = str(phrase or "").strip()
-                        if not phrase:
-                            continue
-                        for variant in (phrase, " " + phrase):
-                            seq = self.tokenizer(
-                                variant,
-                                add_special_tokens=False,
-                                return_attention_mask=False,
-                            )["input_ids"]
-                            key = tuple(int(x) for x in seq)
-                            if key and key not in seen:
-                                seen.add(key)
-                                sequences.append(list(key))
-                    if sequences:
-                        gen_kwargs["bad_words_ids"] = sequences
-
                 with torch.inference_mode():
                     output_ids = self.model.generate(**inputs, **gen_kwargs)
 
@@ -547,6 +572,102 @@ class AtharCouncilEngine:
                 return self.clean_model_text(
                     self.tokenizer.decode(generated, skip_special_tokens=True)
                 )
+
+    def _generate_stream(
+        self,
+        adapter: str,
+        system_prompt: str,
+        user_prompt: str,
+        max_new_tokens: int,
+        *,
+        deterministic: bool = False,
+        repetition_penalty: float = 1.05,
+        no_repeat_ngram_size: Optional[int] = None,
+        forbidden_token_regex: Optional[str] = None,
+        forbidden_phrases: Optional[List[str]] = None,
+    ) -> Iterator[str]:
+        """Stream decoded text chunks incrementally as Qwen generates tokens."""
+        from transformers import TextIteratorStreamer
+
+        try:
+            from transformers import StoppingCriteria, StoppingCriteriaList
+        except Exception:
+            StoppingCriteria = None
+            StoppingCriteriaList = None
+
+        rendered, gen_kwargs = self._build_generation_setup(
+            system_prompt,
+            user_prompt,
+            max_new_tokens,
+            deterministic=deterministic,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            forbidden_token_regex=forbidden_token_regex,
+            forbidden_phrases=forbidden_phrases,
+        )
+
+        streamer = TextIteratorStreamer(
+            self.tokenizer,
+            skip_prompt=True,
+            skip_special_tokens=True,
+        )
+        gen_kwargs["streamer"] = streamer
+
+        cancel_event = threading.Event()
+        if StoppingCriteria is not None and StoppingCriteriaList is not None:
+            class _CancelStoppingCriteria(StoppingCriteria):
+                def __init__(self, event: threading.Event) -> None:
+                    self._event = event
+
+                def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+                    return self._event.is_set()
+
+            existing = gen_kwargs.get("stopping_criteria")
+            criteria = list(existing) if existing is not None else []
+            criteria.append(_CancelStoppingCriteria(cancel_event))
+            gen_kwargs["stopping_criteria"] = StoppingCriteriaList(criteria)
+
+        errors: List[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                with self.model_lock:
+                    use_base = adapter == "base"
+                    adapter_ctx = (
+                        self.model.disable_adapter()
+                        if use_base and hasattr(self.model, "disable_adapter")
+                        else nullcontext()
+                    )
+                    with adapter_ctx:
+                        if not use_base:
+                            self.model.set_adapter(adapter)
+
+                        inputs = self.tokenizer(rendered, return_tensors="pt")
+                        device = next(self.model.parameters()).device
+                        inputs = {k: v.to(device) for k, v in inputs.items()}
+
+                        with torch.inference_mode():
+                            self.model.generate(**inputs, **gen_kwargs)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                try:
+                    streamer.end()
+                except Exception:
+                    pass
+
+        worker = threading.Thread(target=_worker, name=f"athar-gen-stream-{adapter}", daemon=True)
+        worker.start()
+
+        try:
+            for chunk in streamer:
+                if chunk:
+                    yield chunk
+            if errors:
+                raise errors[0]
+        finally:
+            cancel_event.set()
+            worker.join(timeout=30.0)
 
     def _generate_specialist_batch(self, prompts: List[tuple[str, str]]) -> List[str]:
         """Decode independent specialist prompts in a single call to the shared model."""

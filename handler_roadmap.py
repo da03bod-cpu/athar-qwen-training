@@ -13,11 +13,28 @@ import json
 import math
 import os
 import re
+import time
+import uuid
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 ROADMAP_CODE_VERSION = "screen5-v9-stable-two-kpi-hotfixes-2026-10-22"
+SCREEN5_STREAM_SCHEMA_VERSION = "screen5_stream_v1"
+SCREEN5_STREAM_EVENT_TYPES = (
+    "progress",
+    "sprint_started",
+    "sprint_header_completed",
+    "task_completed",
+    "indicator_completed",
+    "task_replaced",
+    "indicator_replaced",
+    "sprint_completed",
+    "sprint_replaced",
+    "completed",
+    "non_fatal_error",
+    "failed",
+)
 VALID_UNITS = frozenset(("percent", "number", "multiplier"))
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫", "01234567890123456789.")
 _ARABIC = re.compile(r"[\u0600-\u06FF]")
@@ -432,6 +449,58 @@ def _parse_indicator_line(line: str) -> dict:
                        "unit": segments[-2].strip(), "target": segments[-1].strip()})
 
 
+def _advisor_kpi_recovery_candidates(source: str) -> list[tuple[str, str, int]]:
+    choices: list[tuple[str, str, int]] = []
+    # These are deliverable types, *not* assumptions about completed work.
+    if "قائمة تحقق" in source and "جاهزية" in source:
+        choices.extend([
+            ("عدد قوائم التحقق من الجاهزية المستكملة والموثقة", "number", 1),
+            ("نسبة بنود قائمة التحقق من الجاهزية التي تم تقييمها وتوثيقها", "percent", 100),
+        ])
+    if "سجل ملاحظات" in source and "جاهزية" in source:
+        choices.append(("عدد سجلات ملاحظات الجاهزية التي تم إعدادها وتوثيقها", "number", 1))
+    if "وثيقة نطاق" in source:
+        choices.append(("عدد وثائق نطاق العمل المكتملة والمقدمة للمراجعة", "number", 1))
+    if "جدول مسؤوليات" in source:
+        choices.append(("عدد جداول المسؤوليات المكتملة والموثقة", "number", 1))
+    if "دليل استخدام" in source:
+        choices.append(("عدد أدلة الاستخدام المكتملة والمراجعة", "number", 1))
+    if "سجل تنفيذ" in source:
+        choices.append(("عدد سجلات التنفيذ المكتملة والموثقة", "number", 1))
+    if "سجل أدلة" in source:
+        choices.append(("عدد سجلات الأدلة المنشأة والموثقة", "number", 1))
+    if "سجل تغيير" in source:
+        choices.append(("عدد سجلات التغيير المكتملة والموثقة", "number", 1))
+    if "ملف أدلة نهائي" in source:
+        choices.append(("عدد ملفات الأدلة النهائية المكتملة والموثقة", "number", 1))
+    return choices
+
+
+def _recover_single_advisor_kpi_line(
+    line: str,
+    output_text: str | None,
+    used_names: set[str],
+) -> tuple[str, bool]:
+    if not output_text or not line.startswith("INDICATOR|"):
+        return line, False
+    parts = line.split("|")
+    if len(parts) < 4:
+        return line, False
+    name = "|".join(parts[1:-2]).strip()
+    if _ANY_ADVISOR_ID.search(name) or not _ADVISOR_AS_TASK.search(name):
+        return line, False
+    for replacement, unit, target in _advisor_kpi_recovery_candidates(output_text):
+        if _norm(replacement) in used_names:
+            continue
+        # Keep the *normal* V9 validator authoritative.
+        try:
+            _indicator({"name": replacement, "unit": unit, "target": target})
+        except RoadmapError:
+            continue
+        return f"INDICATOR|{replacement}|{unit}|{target}", True
+    return line, False
+
+
 def _recover_advisor_kpis_for_assigned_outputs(raw: str, rows: list[dict]) -> str:
     """Conservative repair for an *advisor-directed* KPI in whole-roadmap generation.
 
@@ -452,32 +521,6 @@ def _recover_advisor_kpis_for_assigned_outputs(raw: str, rows: list[dict]) -> st
             source = _text(output.get("text"), limit=1600)
             if source:
                 outputs[row["number"]] = source
-
-    def candidates(source: str) -> list[tuple[str, str, int]]:
-        choices: list[tuple[str, str, int]] = []
-        # These are deliverable types, *not* assumptions about completed work.
-        if "قائمة تحقق" in source and "جاهزية" in source:
-            choices.extend([
-                ("عدد قوائم التحقق من الجاهزية المستكملة والموثقة", "number", 1),
-                ("نسبة بنود قائمة التحقق من الجاهزية التي تم تقييمها وتوثيقها", "percent", 100),
-            ])
-        if "سجل ملاحظات" in source and "جاهزية" in source:
-            choices.append(("عدد سجلات ملاحظات الجاهزية التي تم إعدادها وتوثيقها", "number", 1))
-        if "وثيقة نطاق" in source:
-            choices.append(("عدد وثائق نطاق العمل المكتملة والمقدمة للمراجعة", "number", 1))
-        if "جدول مسؤوليات" in source:
-            choices.append(("عدد جداول المسؤوليات المكتملة والموثقة", "number", 1))
-        if "دليل استخدام" in source:
-            choices.append(("عدد أدلة الاستخدام المكتملة والمراجعة", "number", 1))
-        if "سجل تنفيذ" in source:
-            choices.append(("عدد سجلات التنفيذ المكتملة والموثقة", "number", 1))
-        if "سجل أدلة" in source:
-            choices.append(("عدد سجلات الأدلة المنشأة والموثقة", "number", 1))
-        if "سجل تغيير" in source:
-            choices.append(("عدد سجلات التغيير المكتملة والموثقة", "number", 1))
-        if "ملف أدلة نهائي" in source:
-            choices.append(("عدد ملفات الأدلة النهائية المكتملة والموثقة", "number", 1))
-        return choices
 
     lines = raw.splitlines()
     block: int | None = None
@@ -513,24 +556,14 @@ def _recover_advisor_kpis_for_assigned_outputs(raw: str, rows: list[dict]) -> st
             continue
         if block not in outputs or not line.startswith("INDICATOR|"):
             continue
-        parts = line.split("|")
-        if len(parts) < 4:
-            continue
-        name = "|".join(parts[1:-2]).strip()
-        if _ANY_ADVISOR_ID.search(name) or not _ADVISOR_AS_TASK.search(name):
-            continue
-        for replacement, unit, target in candidates(outputs[block]):
-            if _norm(replacement) in used.setdefault(block, set()):
-                continue
-            # Keep the *normal* V9 validator authoritative.
-            try:
-                _indicator({"name": replacement, "unit": unit, "target": target})
-            except RoadmapError:
-                continue
-            lines[idx] = f"INDICATOR|{replacement}|{unit}|{target}"
-            used[block].add(_norm(replacement))
+        replaced, did_replace = _recover_single_advisor_kpi_line(
+            line, outputs[block], used.setdefault(block, set())
+        )
+        if did_replace:
+            rep_name = replaced.split("|")[1]
+            lines[idx] = replaced
+            used[block].add(_norm(rep_name))
             changed.append(block)
-            break
     for number in sorted(set(changed)):
         print(f"[roadmap] sprint={number} grounded_advisor_kpi_recovery accepted", flush=True)
     return "\n".join(lines) if changed else raw
@@ -912,30 +945,16 @@ def _repair_colliding_tasks(
     )
 
 
-def _write_sprint_batch(
+def _build_sprint_batch_task(
     *,
     data: dict,
-    council: Any,
     advisors: list[dict],
-    system: str,
     opinions: list[dict],
     rows: list[dict],
     completed: list[dict],
     output_by_number: dict[int, Any],
-    repair_budget: dict[int, int] | None = None,
-) -> tuple[list[dict], list[str]]:
-    """Generate a validated batch; isolate failures without returning partials.
-
-    Multi-sprint batches get two attempts. If they still fail, split them and
-    re-generate each failed portion independently. One-sprint batches receive
-    up to three attempts with precise repair guidance. Earlier accepted
-    sprints remain in-memory only until the *entire* request succeeds.
-    """
-    if repair_budget is None:
-        repair_budget = {}
-    numbers = [x["number"] for x in rows]
-    payload = data["payload"]
-    task = {
+) -> dict[str, Any]:
+    return {
         "task": (
             "أنشئ سبرينت لكل رقم معتمد، اعتمادًا على نص المخرج ونتائجه في بيانات السبرينت. "
             "لكل سبرينت عنوان ووصف قصير و3-5 مهام متسلسلة ملموسة لفريق الجمعية و3-5 مؤشرات تقيس إنجاز المخرج. "
@@ -986,6 +1005,321 @@ def _write_sprint_batch(
             "واختم بسطر META_MESSAGE|توصية المجلس المستقبلية بشأن ترتيب العمل"
         ),
     }
+
+
+def _meta_generate_stream(
+    council: Any,
+    system: str,
+    task: dict,
+    tokens: int,
+    *,
+    sample: bool = False,
+    block_non_arabic_scripts: bool = False,
+) -> Iterator[str]:
+    kwargs = {"deterministic": not sample, "repetition_penalty": 1.08}
+    if block_non_arabic_scripts:
+        kwargs["forbidden_token_regex"] = _INVALID_SCRIPTS.pattern
+    if hasattr(council, "_generate_stream"):
+        yield from council._generate_stream("meta", system, _json(task), tokens, **kwargs)
+        return
+    yield council._generate("meta", system, _json(task), tokens, **kwargs)
+
+
+def _make_stream_event(
+    event_type: str,
+    *,
+    run_id: str,
+    consultation_id: str,
+    sequence: int,
+    sprint_number: int | None = None,
+    **fields: Any,
+) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "schema_version": SCREEN5_STREAM_SCHEMA_VERSION,
+        "event": event_type,
+        "run_id": run_id,
+        "consultation_id": consultation_id,
+        "event_id": f"{run_id}:{sequence}",
+        "sequence": sequence,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "sprint_number": sprint_number,
+    }
+    for key, value in fields.items():
+        if value is not None or key in ("failure",):
+            event[key] = value
+    return event
+
+
+class _IncrementalRoadmapParser:
+    """Line-by-line incremental validator for streamed Screen 5 Meta output."""
+
+    def __init__(
+        self,
+        numbers: list[int],
+        row_by_number: dict[int, dict],
+        context_meta: dict[str, Any],
+    ) -> None:
+        self._numbers = list(numbers)
+        self._row_by_number = row_by_number
+        self._context_meta = context_meta
+        self._raw_buf = ""
+        self._line_buf = ""
+        self._in_think = False
+        self._sprint_idx = 0
+        self._current: dict[str, Any] | None = None
+        self._sprints: list[dict] = []
+        self._meta_message = ""
+        self.last_sprint_number: int | None = numbers[0] if numbers else None
+
+    def _sprint_context(self, number: int) -> dict[str, Any]:
+        row = self._row_by_number.get(number) or {}
+        return {
+            "output": row.get("output"),
+            "organization": self._context_meta.get("organization"),
+            "goal": self._context_meta.get("goal"),
+        }
+
+    def _output_text(self, number: int) -> str | None:
+        row = self._row_by_number.get(number) or {}
+        output = row.get("output")
+        if isinstance(output, dict):
+            return _text(output.get("text"), limit=1600) or None
+        return None
+
+    def feed(self, chunk: str) -> list[tuple[str, int, dict[str, Any]]]:
+        if chunk:
+            self._raw_buf += str(chunk)
+        while self._raw_buf:
+            if self._in_think:
+                close_match = re.search(r"</think>", self._raw_buf, re.I)
+                if close_match:
+                    self._raw_buf = self._raw_buf[close_match.end():]
+                    self._in_think = False
+                    continue
+                if len(self._raw_buf) > 7:
+                    self._raw_buf = self._raw_buf[-7:]
+                break
+            open_match = re.search(r"<think>", self._raw_buf, re.I)
+            if open_match:
+                self._line_buf += self._raw_buf[:open_match.start()]
+                self._raw_buf = self._raw_buf[open_match.end():]
+                self._in_think = True
+                continue
+            tail_start = max(0, len(self._raw_buf) - 7)
+            lt_pos = self._raw_buf.rfind("<", tail_start)
+            if lt_pos >= 0 and "<think>".startswith(self._raw_buf[lt_pos:].lower()):
+                self._line_buf += self._raw_buf[:lt_pos]
+                self._raw_buf = self._raw_buf[lt_pos:]
+                break
+            self._line_buf += self._raw_buf
+            self._raw_buf = ""
+            break
+
+        if "\r" in self._line_buf:
+            self._line_buf = self._line_buf.replace("\r\n", "\n").replace("\r", "\n")
+
+        actions: list[tuple[str, int, dict[str, Any]]] = []
+        while "\n" in self._line_buf:
+            raw_line, self._line_buf = self._line_buf.split("\n", 1)
+            actions.extend(self._process_raw_line(raw_line))
+        return actions
+
+    def finish(self) -> tuple[list[tuple[str, int, dict[str, Any]]], list[dict], str]:
+        if self._raw_buf and not self._in_think:
+            self._line_buf += self._raw_buf
+        self._raw_buf = ""
+        actions: list[tuple[str, int, dict[str, Any]]] = []
+        if "\r" in self._line_buf:
+            self._line_buf = self._line_buf.replace("\r\n", "\n").replace("\r", "\n")
+        while "\n" in self._line_buf:
+            raw_line, self._line_buf = self._line_buf.split("\n", 1)
+            actions.extend(self._process_raw_line(raw_line))
+        if self._line_buf:
+            tail = self._line_buf
+            self._line_buf = ""
+            actions.extend(self._process_raw_line(tail))
+        if self._current is not None:
+            raise RoadmapError("Unclosed sprint block")
+        if [x["number"] for x in self._sprints] != self._numbers:
+            raise RoadmapError(f"Sprint block numbers do not match: expected {self._numbers}")
+        if not self._meta_message:
+            raise RoadmapError("Meta Advisor message missing")
+        return actions, self._sprints, self._meta_message
+
+    def _maybe_emit_header(self, cur: dict[str, Any]) -> list[tuple[str, int, dict[str, Any]]]:
+        if cur["header_emitted"] or cur["title"] is None or cur["description"] is None:
+            return []
+        cur["header_emitted"] = True
+        return [(
+            "sprint_header_completed",
+            cur["number"],
+            {"title": cur["title"], "description": cur["description"]},
+        )]
+
+    def _process_raw_line(self, raw_line: str) -> list[tuple[str, int, dict[str, Any]]]:
+        cleaned = re.sub(r"```(?:text|txt|json|markdown|md)?\s*|```", "", raw_line, flags=re.I)
+        line = re.sub(r"^[*•-]\s+", "", cleaned.strip()).replace("｜", "|")
+        if not line:
+            return []
+
+        if line.startswith("BEGIN_SPRINT|"):
+            if self._current is not None:
+                raise RoadmapError("Nested sprint block")
+            number = _required_number(line.partition("|")[2])
+            self.last_sprint_number = number
+            if self._sprint_idx >= len(self._numbers) or number != self._numbers[self._sprint_idx]:
+                raise RoadmapError(f"Sprint block numbers do not match: expected {self._numbers}")
+            self._current = {
+                "number": number,
+                "title": None,
+                "description": None,
+                "header_emitted": False,
+                "tasks": [],
+                "indicators": [],
+                "task_norms": set(),
+                "indicator_norms": set(),
+                "advisor_kpi_recovered": False,
+            }
+            return [("sprint_started", number, {"sprint": {"number": number}})]
+
+        if line == "END_SPRINT":
+            if self._current is None:
+                raise RoadmapError("END_SPRINT without BEGIN_SPRINT")
+            sprint_obj = _validate_sprint(self._current, self._current["number"])
+            _check_historical_lookback(sprint_obj, self._sprint_context(sprint_obj["number"]))
+            self._sprints.append(sprint_obj)
+            self._sprint_idx += 1
+            recovered_flag = self._current["advisor_kpi_recovered"]
+            self._current = None
+            return [(
+                "sprint_parsed",
+                sprint_obj["number"],
+                {"sprint": sprint_obj, "advisor_kpi_recovered": recovered_flag},
+            )]
+
+        if line.startswith("META_MESSAGE|"):
+            _require_generated_arabic_quality(line)
+            message = _text(line.partition("|")[2], limit=1100, arabic=True)
+            if message:
+                self._meta_message = message
+            return []
+
+        if self._current is None:
+            return []
+
+        cur = self._current
+        num = cur["number"]
+        key, delim, val = line.partition("|")
+        if not delim:
+            raise RoadmapError("Unrecognized line in sprint block")
+
+        _require_generated_arabic_quality(line)
+        ctx = self._sprint_context(num)
+
+        if key == "TITLE":
+            title = _text(val, limit=130, arabic=True)
+            if not title:
+                raise RoadmapError(f"Sprint {num} missing Arabic title or description")
+            if _ANY_ADVISOR_ID.search(title):
+                raise RoadmapError(f"Sprint {num} title/description contains advisor ID")
+            _check_historical_lookback({"title": title}, ctx)
+            cur["title"] = title
+            return self._maybe_emit_header(cur)
+
+        if key == "DESCRIPTION":
+            desc = _text(val, limit=650, arabic=True)
+            if not desc:
+                raise RoadmapError(f"Sprint {num} missing Arabic title or description")
+            if _ANY_ADVISOR_ID.search(desc):
+                raise RoadmapError(f"Sprint {num} title/description contains advisor ID")
+            _check_historical_lookback({"description": desc}, ctx)
+            cur["description"] = desc
+            return self._maybe_emit_header(cur)
+
+        if key == "TASK":
+            if not cur["header_emitted"]:
+                raise RoadmapError(f"Sprint {num} missing Arabic title or description")
+            if len(cur["tasks"]) >= 5:
+                raise RoadmapError(f"Sprint {num} should have 3-5 tasks")
+            parsed = _parse_task_line(val)
+            clean = _text(parsed.get("text"), limit=360, arabic=True)
+            if not clean:
+                raise RoadmapError("Empty/invalid task text")
+            if _ANY_ADVISOR_ID.search(clean) or _ADVISOR_AS_TASK.search(clean):
+                raise RoadmapError("Task is about calling an advisor, not an executable NGO action")
+            normed = _norm(clean)
+            if normed in cur["task_norms"]:
+                raise RoadmapError("Duplicate tasks in sprint")
+            task_obj = {
+                "text": clean,
+                "planned_percent": _planned_percent(parsed.get("planned_percent")),
+            }
+            _check_historical_lookback({"tasks": [task_obj]}, ctx)
+            task_idx = len(cur["tasks"])
+            cur["tasks"].append(task_obj)
+            cur["task_norms"].add(normed)
+            return [("task_completed", num, {"task_index": task_idx, "task": task_obj})]
+
+        if key == "INDICATOR":
+            if not cur["header_emitted"]:
+                raise RoadmapError(f"Sprint {num} missing Arabic title or description")
+            if len(cur["indicators"]) >= 5:
+                raise RoadmapError(f"Sprint {num} should have 3-5 indicators")
+            effective_line, recovered = _recover_single_advisor_kpi_line(
+                line, self._output_text(num), cur["indicator_norms"]
+            )
+            if recovered:
+                cur["advisor_kpi_recovered"] = True
+                print(f"[roadmap] sprint={num} grounded_advisor_kpi_recovery accepted", flush=True)
+            try:
+                ind_obj = _parse_indicator_line(effective_line)
+            except RoadmapError as exc:
+                indicator_name = _text("|".join(line.split("|")[1:-2]), limit=160)
+                raise RoadmapError(
+                    f"Sprint {num} indicator {indicator_name!r}: {exc}"
+                ) from exc
+            normed = _norm(ind_obj["name"])
+            if normed in cur["indicator_norms"]:
+                raise RoadmapError(f"Sprint {num} has duplicate indicators")
+            _check_historical_lookback({"indicators": [ind_obj]}, ctx)
+            ind_idx = len(cur["indicators"])
+            cur["indicators"].append(ind_obj)
+            cur["indicator_norms"].add(normed)
+            extra = {"indicator_index": ind_idx, "indicator": ind_obj}
+            if recovered:
+                extra["recovery_code"] = "ADVISOR_KPI_RECOVERED"
+            return [("indicator_completed", num, extra)]
+
+        raise RoadmapError("Unknown sprint output field")
+
+
+def _write_sprint_batch(
+    *,
+    data: dict,
+    council: Any,
+    advisors: list[dict],
+    system: str,
+    opinions: list[dict],
+    rows: list[dict],
+    completed: list[dict],
+    output_by_number: dict[int, Any],
+    repair_budget: dict[int, int] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Generate a validated batch; isolate failures without returning partials.
+
+    Multi-sprint batches get two attempts. If they still fail, split them and
+    re-generate each failed portion independently. One-sprint batches receive
+    up to three attempts with precise repair guidance. Earlier accepted
+    sprints remain in-memory only until the *entire* request succeeds.
+    """
+    if repair_budget is None:
+        repair_budget = {}
+    numbers = [x["number"] for x in rows]
+    payload = data["payload"]
+    task = _build_sprint_batch_task(
+        data=data, advisors=advisors, opinions=opinions,
+        rows=rows, completed=completed, output_by_number=output_by_number,
+    )
     attempts = (2 if len(rows) > 1 else max(
         1, min(4, int(os.getenv("ROADMAP_SINGLE_SPRINT_ATTEMPTS", "3")))
     ))
@@ -1343,3 +1677,590 @@ def consult_roadmap(council: Any, request: dict) -> dict:
         # Do not accidentally tell backend a completed roadmap has been saved.
         print(f"[roadmap] ERROR: {type(exc).__name__}: {exc}", flush=True)
         return {"status": "FAILED", "error": "Roadmap inference failed; inspect RunPod logs."}
+
+
+def _emit_action_as_stream_events(
+    action_type: str,
+    sprint_num: int,
+    extra: dict[str, Any],
+    stream_state: dict[str, Any],
+) -> list[dict[str, Any]]:
+    run_id = stream_state["run_id"]
+    consultation_id = stream_state["consultation_id"]
+    next_seq = stream_state["next_seq"]
+    events: list[dict[str, Any]] = []
+
+    if action_type == "sprint_started":
+        if sprint_num not in stream_state["started_sprints"]:
+            stream_state["started_sprints"].add(sprint_num)
+            events.append(_make_stream_event(
+                "sprint_started",
+                run_id=run_id,
+                consultation_id=consultation_id,
+                sequence=next_seq(),
+                sprint_number=sprint_num,
+                sprint=extra["sprint"],
+            ))
+        return events
+
+    if action_type == "sprint_header_completed":
+        header_pair = (extra["title"], extra["description"])
+        if stream_state["emitted_headers"].get(sprint_num) != header_pair:
+            stream_state["emitted_headers"][sprint_num] = header_pair
+            events.append(_make_stream_event(
+                "sprint_header_completed",
+                run_id=run_id,
+                consultation_id=consultation_id,
+                sequence=next_seq(),
+                sprint_number=sprint_num,
+                title=extra["title"],
+                description=extra["description"],
+            ))
+        return events
+
+    if action_type == "task_completed":
+        idx = extra["task_index"]
+        task_obj = extra["task"]
+        emitted = stream_state["emitted_tasks"].setdefault(sprint_num, [])
+        if idx < len(emitted):
+            if emitted[idx] != task_obj:
+                emitted[idx] = task_obj
+                events.append(_make_stream_event(
+                    "task_replaced",
+                    run_id=run_id,
+                    consultation_id=consultation_id,
+                    sequence=next_seq(),
+                    sprint_number=sprint_num,
+                    task_index=idx,
+                    task=task_obj,
+                    reason="retry_update",
+                ))
+        else:
+            emitted.append(task_obj)
+            events.append(_make_stream_event(
+                "task_completed",
+                run_id=run_id,
+                consultation_id=consultation_id,
+                sequence=next_seq(),
+                sprint_number=sprint_num,
+                task_index=idx,
+                task=task_obj,
+            ))
+        return events
+
+    if action_type == "indicator_completed":
+        idx = extra["indicator_index"]
+        ind_obj = extra["indicator"]
+        emitted = stream_state["emitted_indicators"].setdefault(sprint_num, [])
+        optional_extra: dict[str, Any] = {}
+        if extra.get("recovery_code"):
+            optional_extra["recovery_code"] = extra["recovery_code"]
+        if idx < len(emitted):
+            if emitted[idx] != ind_obj:
+                emitted[idx] = ind_obj
+                events.append(_make_stream_event(
+                    "indicator_replaced",
+                    run_id=run_id,
+                    consultation_id=consultation_id,
+                    sequence=next_seq(),
+                    sprint_number=sprint_num,
+                    indicator_index=idx,
+                    indicator=ind_obj,
+                    reason="retry_update",
+                    **optional_extra,
+                ))
+        else:
+            emitted.append(ind_obj)
+            events.append(_make_stream_event(
+                "indicator_completed",
+                run_id=run_id,
+                consultation_id=consultation_id,
+                sequence=next_seq(),
+                sprint_number=sprint_num,
+                indicator_index=idx,
+                indicator=ind_obj,
+                **optional_extra,
+            ))
+        return events
+
+    return events
+
+
+def _emit_sprint_completion_events(
+    sprint_num: int,
+    sprint_obj: dict[str, Any],
+    stream_state: dict[str, Any],
+    *,
+    reason: str | None = None,
+) -> list[dict[str, Any]]:
+    run_id = stream_state["run_id"]
+    consultation_id = stream_state["consultation_id"]
+    next_seq = stream_state["next_seq"]
+    if sprint_num in stream_state["completed_sprints"]:
+        if stream_state["completed_sprints"][sprint_num] != sprint_obj:
+            stream_state["completed_sprints"][sprint_num] = sprint_obj
+            return [_make_stream_event(
+                "sprint_replaced",
+                run_id=run_id,
+                consultation_id=consultation_id,
+                sequence=next_seq(),
+                sprint_number=sprint_num,
+                sprint=sprint_obj,
+                reason=reason or "retry_update",
+            )]
+        return []
+    stream_state["completed_sprints"][sprint_num] = sprint_obj
+    return [_make_stream_event(
+        "sprint_completed",
+        run_id=run_id,
+        consultation_id=consultation_id,
+        sequence=next_seq(),
+        sprint_number=sprint_num,
+        sprint=sprint_obj,
+    )]
+
+
+def _write_sprint_batch_stream(
+    *,
+    data: dict,
+    council: Any,
+    advisors: list[dict],
+    system: str,
+    opinions: list[dict],
+    rows: list[dict],
+    completed: list[dict],
+    output_by_number: dict[int, Any],
+    stream_state: dict[str, Any],
+    repair_budget: dict[int, int] | None = None,
+):
+    """Streaming counterpart of _write_sprint_batch with live line-by-line emission."""
+    if repair_budget is None:
+        repair_budget = {}
+    numbers = [x["number"] for x in rows]
+    row_by_number = {x["number"]: x for x in rows}
+    payload = data["payload"]
+    task = _build_sprint_batch_task(
+        data=data,
+        advisors=advisors,
+        opinions=opinions,
+        rows=rows,
+        completed=completed,
+        output_by_number=output_by_number,
+    )
+    attempts = 2 if len(rows) > 1 else max(
+        1, min(4, int(os.getenv("ROADMAP_SINGLE_SPRINT_ATTEMPTS", "3")))
+    )
+    error: str | None = None
+    advisor_slugs = {a["slug"] for a in advisors}
+    run_id = stream_state["run_id"]
+    consultation_id = stream_state["consultation_id"]
+    next_seq = stream_state["next_seq"]
+
+    for attempt in range(attempts):
+        candidate = dict(task)
+        if error:
+            candidate["repair_instruction"] = (
+                f"المحاولة السابقة رُفضت: {error}. أعد السبرينتات المطلوبة كاملة بالأرقام نفسها، "
+                "واستبدل المؤشر الضعيف بمؤشر يقيس مستندًا أو عنصرًا منجزًا من المخرج المخصص للسبرينت. "
+                "إرشادات القياس الخاصة بكل سبرينت أفكار لتحديد ما يُقاس وليست نصوص مؤشرات تُنسخ حرفيًا. "
+                "إذا سبب الرفض هو تكرار المهام مع سبرينت آخر، فأعد كتابة 3-5 مهام مختلفة مرتبطة "
+                "بمخرج كل سبرينت وبخطوة تقدّم جديدة؛ لا تنسخ مهام previous_sprints_summary أو سبرينت آخر في الدفعة. "
+                "أعد كتابة 3-5 مؤشرات سليمة لكل سبرينت ولا تكرر الأسماء داخل السبرينت."
+            )
+
+        parser = _IncrementalRoadmapParser(
+            numbers,
+            row_by_number,
+            {"organization": payload.get("organization"), "goal": payload.get("goal")},
+        )
+        prior_rows_live = [
+            {**p, "output_key": _output_key(output_by_number[p["number"]])}
+            for p in completed
+        ]
+        parsed_entries: list[dict[str, Any]] = []
+
+        def _handle_actions(actions: list[tuple[str, int, dict[str, Any]]]):
+            for action_type, sprint_num, extra in actions:
+                if action_type == "sprint_parsed":
+                    sprint_obj = extra["sprint"]
+                    source_row = row_by_number[sprint_num]
+                    current = {**sprint_obj, "output_key": _output_key(source_row["output"])}
+                    collision_msg: str | None = None
+                    try:
+                        _check_recent_history(current, prior_rows_live)
+                    except RoadmapError as collision:
+                        if "repeats" not in str(collision) or "sprint tasks" not in str(collision):
+                            raise
+                        collision_msg = str(collision)
+                    prior_rows_live.append(current)
+                    parsed_entries.append({
+                        "sprint": sprint_obj,
+                        "source": source_row,
+                        "collision": collision_msg,
+                    })
+                    if collision_msg is None:
+                        for evt in _emit_sprint_completion_events(sprint_num, sprint_obj, stream_state):
+                            yield evt
+                else:
+                    for evt in _emit_action_as_stream_events(action_type, sprint_num, extra, stream_state):
+                        yield evt
+
+        try:
+            for chunk in _meta_generate_stream(
+                council,
+                system,
+                candidate,
+                int(os.getenv("ROADMAP_META_TOKENS", "1900")),
+                sample=(attempt > 0),
+                block_non_arabic_scripts=True,
+            ):
+                yield from _handle_actions(parser.feed(chunk))
+
+            trailing_actions, _, note = parser.finish()
+            yield from _handle_actions(trailing_actions)
+            _check_council_message(note, advisor_slugs)
+
+            # Now the token stream has ended and council.model_lock is released,
+            # so any deferred collision repairs can safely invoke _repair_colliding_tasks.
+            prior_rows_repair = [
+                {**p, "output_key": _output_key(output_by_number[p["number"]])}
+                for p in completed
+            ]
+            final_sprints: list[dict[str, Any]] = []
+            repair_notes: list[str] = []
+
+            for entry in parsed_entries:
+                sprint_obj = entry["sprint"]
+                source_row = entry["source"]
+                sprint_num = sprint_obj["number"]
+                collision_msg = entry["collision"]
+                if collision_msg is None:
+                    # Re-check in case an earlier sprint in the same batch was repaired.
+                    current = {**sprint_obj, "output_key": _output_key(source_row["output"])}
+                    try:
+                        _check_recent_history(current, prior_rows_repair)
+                    except RoadmapError as late_collision:
+                        if "repeats" not in str(late_collision) or "sprint tasks" not in str(late_collision):
+                            raise
+                        collision_msg = str(late_collision)
+
+                if collision_msg is not None:
+                    repaired, repair_note = _repair_colliding_tasks(
+                        council=council,
+                        system=system,
+                        data=data,
+                        sprint=sprint_obj,
+                        source=source_row,
+                        prior_rows=prior_rows_repair,
+                        opinions=opinions,
+                        collision=collision_msg,
+                        repair_budget=repair_budget,
+                    )
+                    _check_council_message(repair_note, advisor_slugs)
+                    repair_notes.append(repair_note)
+                    prev_tasks = stream_state["emitted_tasks"].get(sprint_num, [])
+                    for idx, new_task in enumerate(repaired["tasks"]):
+                        if idx < len(prev_tasks):
+                            if prev_tasks[idx] != new_task:
+                                prev_tasks[idx] = new_task
+                                yield _make_stream_event(
+                                    "task_replaced",
+                                    run_id=run_id,
+                                    consultation_id=consultation_id,
+                                    sequence=next_seq(),
+                                    sprint_number=sprint_num,
+                                    task_index=idx,
+                                    task=new_task,
+                                    reason="collision_repair",
+                                )
+                        else:
+                            prev_tasks.append(new_task)
+                            yield _make_stream_event(
+                                "task_completed",
+                                run_id=run_id,
+                                consultation_id=consultation_id,
+                                sequence=next_seq(),
+                                sprint_number=sprint_num,
+                                task_index=idx,
+                                task=new_task,
+                            )
+                    stream_state["emitted_tasks"][sprint_num] = list(repaired["tasks"])
+                    for evt in _emit_sprint_completion_events(
+                        sprint_num, repaired, stream_state, reason="collision_repair"
+                    ):
+                        yield evt
+                    sprint_obj = repaired
+
+                final_sprints.append(sprint_obj)
+                prior_rows_repair.append({
+                    **sprint_obj,
+                    "output_key": _output_key(source_row["output"]),
+                })
+
+            return final_sprints, [note] + repair_notes
+
+        except RoadmapError as exc:
+            error = str(exc)
+            print(
+                f"[roadmap] generate_stream batch={numbers} attempt={attempt + 1}/{attempts} "
+                f"rejected: {error}",
+                flush=True,
+            )
+            will_retry_or_split = (attempt + 1 < attempts) or (len(rows) > 1)
+            if will_retry_or_split:
+                yield _make_stream_event(
+                    "non_fatal_error",
+                    run_id=run_id,
+                    consultation_id=consultation_id,
+                    sequence=next_seq(),
+                    sprint_number=parser.last_sprint_number,
+                    failure={
+                        "code": "STREAM_ATTEMPT_RETRY",
+                        "message": error,
+                        "retryable": True,
+                    },
+                )
+
+    if len(rows) > 1:
+        print(
+            f"[roadmap] stream batch={numbers} exhausted retries; isolating sprints "
+            "without accepting partial results",
+            flush=True,
+        )
+        mid = len(rows) // 2
+        left, left_notes = yield from _write_sprint_batch_stream(
+            data=data,
+            council=council,
+            advisors=advisors,
+            system=system,
+            opinions=opinions,
+            rows=rows[:mid],
+            completed=completed,
+            output_by_number=output_by_number,
+            stream_state=stream_state,
+            repair_budget=repair_budget,
+        )
+        right, right_notes = yield from _write_sprint_batch_stream(
+            data=data,
+            council=council,
+            advisors=advisors,
+            system=system,
+            opinions=opinions,
+            rows=rows[mid:],
+            completed=completed + left,
+            output_by_number=output_by_number,
+            stream_state=stream_state,
+            repair_budget=repair_budget,
+        )
+        return left + right, left_notes + right_notes
+
+    raise RoadmapError(f"Failed sprint batch {numbers} after isolated retries: {error}")
+
+
+def _complete_stream(
+    request: dict,
+    data: dict,
+    council: Any,
+    advisors: list[dict],
+    persona: str,
+    *,
+    run_id: str,
+    consultation_id: str,
+    stream_state: dict[str, Any],
+):
+    payload = data["payload"]
+    requested = _validate_generate_request(payload)
+    if all(x["output"] is None for x in requested) and not payload.get("goal") and not payload.get("intervention"):
+        raise RoadmapError("No outputs, intervention, or goal to ground roadmap")
+
+    next_seq = stream_state["next_seq"]
+    yield _make_stream_event(
+        "progress",
+        run_id=run_id,
+        consultation_id=consultation_id,
+        sequence=next_seq(),
+        sprint_number=None,
+        stage="specialists",
+        progress_percent=5,
+        message="Analyzing request with selected specialists.",
+        total_sprints=len(requested),
+    )
+
+    opinions, messages = _specialist_messages(council, data, advisors, _context(data, requested))
+    for model_message in messages:
+        _require_generated_arabic_quality(model_message["message"])
+        _check_council_message(model_message["message"], {a["slug"] for a in advisors})
+    for opinion in opinions:
+        _require_generated_arabic_quality(opinion["reasoning"])
+
+    yield _make_stream_event(
+        "progress",
+        run_id=run_id,
+        consultation_id=consultation_id,
+        sequence=next_seq(),
+        sprint_number=None,
+        stage="meta_preparing",
+        progress_percent=15,
+        message="Specialists analysis complete; starting progressive sprint generation.",
+        advisors_count=len(opinions),
+        total_sprints=len(requested),
+    )
+
+    system = _meta_system(persona)
+    batch_size = max(1, min(3, int(os.getenv("ROADMAP_BATCH_SIZE", "2"))))
+    completed: list[dict[str, Any]] = []
+    meta_messages: list[str] = []
+    encountered = Counter()
+    output_by_number = {x["number"]: x["output"] for x in requested}
+    all_keys = Counter(_output_key(x["output"]) for x in requested)
+    repair_budget: dict[int, int] = {}
+
+    for first in range(0, len(requested), batch_size):
+        rows = requested[first:first + batch_size]
+        payload_rows = []
+        for row in rows:
+            key = _output_key(row["output"])
+            encountered[key] += 1
+            payload_rows.append({
+                **row,
+                "output_occurrence": encountered[key],
+                "output_total_sprints": all_keys[key],
+            })
+        new_sprints, notes = yield from _write_sprint_batch_stream(
+            data=data,
+            council=council,
+            advisors=advisors,
+            system=system,
+            opinions=opinions,
+            rows=payload_rows,
+            completed=completed,
+            output_by_number=output_by_number,
+            stream_state=stream_state,
+            repair_budget=repair_budget,
+        )
+        completed.extend(new_sprints)
+        meta_messages.extend(notes)
+        pct = min(95, 15 + int(80 * len(completed) / max(1, len(requested))))
+        yield _make_stream_event(
+            "progress",
+            run_id=run_id,
+            consultation_id=consultation_id,
+            sequence=next_seq(),
+            sprint_number=completed[-1]["number"] if completed else None,
+            stage="sprints_progress",
+            progress_percent=pct,
+            completed_sprints=len(completed),
+            total_sprints=len(requested),
+        )
+
+    if [x["number"] for x in completed] != [x["number"] for x in requested]:
+        raise RoadmapError("Incomplete roadmap: no partial successes allowed")
+
+    final_result = _envelope(opinions, messages, meta_messages, {"sprints": completed})
+    yield _make_stream_event(
+        "completed",
+        run_id=run_id,
+        consultation_id=consultation_id,
+        sequence=next_seq(),
+        sprint_number=None,
+        progress_percent=100,
+        result=final_result,
+    )
+
+
+def consult_roadmap_stream(council: Any, request: dict) -> Iterator[dict[str, Any]]:
+    """Progressive streaming generator for Screen 5 roadmap generation."""
+    print(f"[roadmap] code_version={ROADMAP_CODE_VERSION} stream=true", flush=True)
+    raw_req = request if isinstance(request, dict) else {}
+    raw_payload = raw_req.get("payload") if isinstance(raw_req.get("payload"), dict) else {}
+    run_id = str(raw_req.get("run_id") or "").strip() or f"run5-{uuid.uuid4().hex[:12]}"
+    consultation_id = str(
+        raw_req.get("consultation_id")
+        or raw_payload.get("consultation_id")
+        or raw_req.get("id")
+        or run_id
+    ).strip()
+    seq_counter = [0]
+
+    def _next_seq() -> int:
+        seq_counter[0] += 1
+        return seq_counter[0]
+
+    stream_state: dict[str, Any] = {
+        "run_id": run_id,
+        "consultation_id": consultation_id,
+        "next_seq": _next_seq,
+        "started_sprints": set(),
+        "emitted_headers": {},
+        "emitted_tasks": {},
+        "emitted_indicators": {},
+        "completed_sprints": {},
+    }
+
+    try:
+        data = _input(request)
+        advisors = _advisor_roster(data["payload"], council)
+        persona = _meta_prompt(council, data.get("meta_advisor"))
+        if data["kind"] == "generate":
+            yield from _complete_stream(
+                request,
+                data,
+                council,
+                advisors,
+                persona,
+                run_id=run_id,
+                consultation_id=consultation_id,
+                stream_state=stream_state,
+            )
+            return
+        legacy_regen = _regenerate(data, council, advisors, persona)
+        yield _make_stream_event(
+            "completed",
+            run_id=run_id,
+            consultation_id=consultation_id,
+            sequence=_next_seq(),
+            sprint_number=None,
+            progress_percent=100,
+            result=legacy_regen,
+        )
+    except RoadmapError as exc:
+        last_sprint = (
+            max(stream_state["started_sprints"])
+            if stream_state["started_sprints"]
+            else None
+        )
+        yield _make_stream_event(
+            "failed",
+            run_id=run_id,
+            consultation_id=consultation_id,
+            sequence=_next_seq(),
+            sprint_number=last_sprint,
+            status="FAILED",
+            failure={
+                "code": "ROADMAP_VALIDATION_FAILED",
+                "message": str(exc),
+                "retryable": False,
+                "partial_discarded": True,
+            },
+        )
+    except Exception as exc:
+        print(f"[roadmap] STREAM ERROR: {type(exc).__name__}: {exc}", flush=True)
+        last_sprint = (
+            max(stream_state["started_sprints"])
+            if stream_state["started_sprints"]
+            else None
+        )
+        yield _make_stream_event(
+            "failed",
+            run_id=run_id,
+            consultation_id=consultation_id,
+            sequence=_next_seq(),
+            sprint_number=last_sprint,
+            status="FAILED",
+            failure={
+                "code": "ROADMAP_STREAM_ERROR",
+                "message": "Roadmap streaming inference failed; inspect RunPod logs.",
+                "retryable": True,
+                "partial_discarded": True,
+            },
+        )
